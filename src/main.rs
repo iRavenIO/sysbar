@@ -9,13 +9,21 @@
 //! work while the system is struggling, so it lives in this already running
 //! process: nothing is started, nothing is waited on, all drawing is software,
 //! the process memory is locked, and systemd's watchdog restarts a stuck loop.
+//!
+//! Hyprland stacks top-anchored layers in the order they were created, so the
+//! row sits under the bar only while it is newer. When the bar comes back (a
+//! shell restart or reload), Hyprland's event socket says so and the row is
+//! made again, which puts it under the bar once more.
+//!
+//! `sysbar --show` opens the popup by hand (Super Alt Delete).
 
 mod draw;
 mod procs;
 mod stats;
 
+use std::io::{BufRead, BufReader};
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -25,6 +33,7 @@ use smithay_client_toolkit::{
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{
+            channel::{self, Channel},
             timer::{TimeoutAction, Timer},
             EventLoop,
         },
@@ -53,6 +62,18 @@ use stats::{Collector, Level, Metric};
 
 /// Row height in logical pixels.
 const HEIGHT: u32 = 22;
+/// The Omarchy bar's layer namespace; the row must be made after it.
+const BAR_NAMESPACE: &str = "omarchy-bar";
+/// The popup's title when it is opened by hand.
+const SHOW_REASON: &str = "The heaviest apps right now";
+
+/// What the side threads tell the event loop.
+enum Note {
+    /// The bar's layer opened again.
+    BarOpened,
+    /// `sysbar --show` asked for the popup.
+    Show,
+}
 const TICK: Duration = Duration::from_secs(2);
 /// Do not repeat the spoken GPU warning more often than this.
 const SAY_EVERY: Duration = Duration::from_secs(600);
@@ -78,6 +99,8 @@ struct Popup {
     apps: Vec<procs::App>,
     sel: usize,
     armed: bool,
+    /// Opened by hand: closing it starts no snooze.
+    manual: bool,
 }
 
 struct Closing {
@@ -118,6 +141,61 @@ struct App {
     hovered: Option<usize>,
     locked: bool,
     exit: bool,
+}
+
+/// The row's layer surface: a full-width strip at the top that windows keep clear of.
+fn create_row(compositor: &CompositorState, layer_shell: &LayerShell, qh: &QueueHandle<App>) -> LayerSurface {
+    let surface = compositor.create_surface(qh);
+    let layer = layer_shell.create_layer_surface(qh, surface, Layer::Top, Some("sysbar"), None);
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+    layer.set_size(0, HEIGHT);
+    layer.set_exclusive_zone(HEIGHT as i32);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    layer.commit();
+    layer
+}
+
+/// Follows Hyprland's event socket on its own thread and sends a message each
+/// time the bar's layer opens. Reconnects after a lost socket; without Hyprland
+/// it just ends, and the row stays where it is.
+fn watch_bar(tx: channel::Sender<Note>) {
+    let path = match (std::env::var("XDG_RUNTIME_DIR"), std::env::var("HYPRLAND_INSTANCE_SIGNATURE")) {
+        (Ok(run), Ok(sig)) => format!("{run}/hypr/{sig}/.socket2.sock"),
+        _ => return,
+    };
+    let want = format!("openlayer>>{BAR_NAMESPACE}");
+    std::thread::spawn(move || loop {
+        if let Ok(stream) = UnixStream::connect(&path) {
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                if line == want && tx.send(Note::BarOpened).is_err() {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    });
+}
+
+/// The abstract socket `sysbar --show` writes to, one per user.
+fn show_addr() -> std::io::Result<SocketAddr> {
+    SocketAddr::from_abstract_name(format!("sysbar-{}", unsafe { libc::getuid() }).as_bytes())
+}
+
+/// Waits on its own thread for `sysbar --show`; all it can do is open the popup.
+fn watch_show(tx: channel::Sender<Note>) {
+    let Ok(sock) = show_addr().and_then(|a| UnixDatagram::bind_addr(&a)) else {
+        eprintln!("sysbar: show socket: {}", std::io::Error::last_os_error());
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        while let Ok(n) = sock.recv(&mut buf) {
+            if &buf[..n] == b"show" && tx.send(Note::Show).is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// Keeps sysbar's code (and the libraries it runs) in RAM, so it still answers
@@ -193,6 +271,7 @@ impl App {
                 self.open_popup(qh, reason);
             } else if let Some(p) = self.popup.as_mut() {
                 p.reason = reason;
+                p.manual = false;
             }
         }
         if self.popup.is_some() {
@@ -229,15 +308,29 @@ impl App {
         layer.wl_surface().set_buffer_scale(self.scale.max(1));
         layer.commit();
         self.scanner.reset();
-        self.popup = Some(Popup { layer, configured: false, buffer: None, reason, apps: Vec::new(), sel: 0, armed: false });
+        self.popup = Some(Popup { layer, configured: false, buffer: None, reason, apps: Vec::new(), sel: 0, armed: false, manual: false });
         self.refresh_apps();
     }
 
+    /// Opens the popup by hand, snooze or not; an open one stays as it is.
+    fn show(&mut self, qh: &QueueHandle<Self>) {
+        if self.popup.is_some() {
+            return;
+        }
+        self.open_popup(qh, SHOW_REASON.into());
+        if let Some(p) = self.popup.as_mut() {
+            p.manual = true;
+        }
+    }
+
     fn dismiss(&mut self) {
+        let manual = self.popup.as_ref().is_some_and(|p| p.manual);
         self.popup = None;
         self.pointer_in_popup = false;
         self.hovered = None;
-        self.snooze_until = Some(Instant::now() + SNOOZE);
+        if !manual {
+            self.snooze_until = Some(Instant::now() + SNOOZE);
+        }
     }
 
     fn refresh_apps(&mut self) {
@@ -291,6 +384,13 @@ impl App {
         if let Some(i) = self.hovered {
             self.select(i);
         }
+    }
+
+    /// Makes the row again so it is stacked under a bar that was just made.
+    fn remake_row(&mut self, qh: &QueueHandle<Self>) {
+        self.layer = create_row(&self.compositor, &self.layer_shell, qh);
+        self.buffer = None;
+        self.configured = false;
     }
 
     fn draw(&mut self, _qh: &QueueHandle<Self>) {
@@ -514,6 +614,16 @@ fn main() {
         return;
     }
 
+    // `sysbar --show`: ask the running sysbar to open the popup.
+    if std::env::args().any(|a| a == "--show") {
+        let sent = show_addr().and_then(|a| UnixDatagram::unbound()?.send_to_addr(b"show", &a));
+        if let Err(e) = sent {
+            eprintln!("sysbar: is sysbar running? {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let conn = Connection::connect_to_env().expect("sysbar: no Wayland display");
     let (globals, event_queue) = registry_queue_init::<App>(&conn).expect("sysbar: registry");
     let qh = event_queue.handle();
@@ -522,13 +632,7 @@ fn main() {
     let layer_shell = LayerShell::bind(&globals, &qh).expect("sysbar: layer shell missing");
     let shm = Shm::bind(&globals, &qh).expect("sysbar: wl_shm missing");
 
-    let surface = compositor.create_surface(&qh);
-    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("sysbar"), None);
-    layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
-    layer.set_size(0, HEIGHT);
-    layer.set_exclusive_zone(HEIGHT as i32);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-    layer.commit();
+    let layer = create_row(&compositor, &layer_shell, &qh);
 
     // Room for the row and the popup, so an incident needs no new memory to draw.
     let pool = SlotPool::new(4 * 1024 * 1024, &shm).expect("sysbar: shm pool");
@@ -583,6 +687,18 @@ fn main() {
             TimeoutAction::ToDuration(TICK)
         })
         .expect("sysbar: timer");
+    let (notes, rx): (_, Channel<Note>) = channel::channel();
+    watch_bar(notes.clone());
+    watch_show(notes);
+    let note_qh = qh.clone();
+    event_loop
+        .handle()
+        .insert_source(rx, move |event, _, app: &mut App| match event {
+            channel::Event::Msg(Note::BarOpened) => app.remake_row(&note_qh),
+            channel::Event::Msg(Note::Show) => app.show(&note_qh),
+            channel::Event::Closed => {}
+        })
+        .expect("sysbar: notes");
 
     sd_notify("READY=1");
     while !app.exit {

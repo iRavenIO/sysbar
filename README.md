@@ -13,6 +13,28 @@ red and flashes, and `say` (susu) warns once every 10 minutes at most.
 Drawing is done in software into shared memory, never on the GPU. It uses about
 7 MB of memory and well under 0.1% CPU.
 
+## Incident popup
+
+When the GPU logs an error, or RAM, swap or memory pressure turns red, a popup
+drops down by itself with the six heaviest apps (RAM, CPU, and whether they use
+the GPU). Choose with the arrows or the mouse; Enter (or a click) twice closes
+the app: it is asked to quit, and ended by force after 3 s. Esc dismisses it
+for 5 minutes.
+
+An app is one systemd scope the desktop launched; in a terminal it is named
+after what runs inside. Never offered: the desktop itself (Hyprland, the bar,
+Xwayland, PipeWire, portals), services, and any Claude session together with
+everything it started.
+
+It is built not to hang when the system does: it lives in the running sysbar
+(nothing is started), draws in software, reads /proc directly, never waits on
+another program, keeps its code locked in RAM, and the systemd watchdog
+restarts it if its loop stops for 10 s.
+
+`sysbar --apps` lists what the popup would offer now. To try it safely on
+dummies: `SYSBAR_TEST_ONLY=name SYSBAR_TEST_POPUP="text" sysbar` offers only
+scopes whose name contains `name`.
+
 ## Build and install
 
     cargo build --release

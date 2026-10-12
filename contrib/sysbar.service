@@ -5,11 +5,15 @@ After=graphical-session.target
 Requisite=graphical-session.target
 
 [Service]
+Type=notify
+NotifyAccess=main
+# sysbar pings every 2 s; a loop stuck for 10 s is restarted.
+WatchdogSec=10
 Environment="PATH=/home/kousha/.local/bin:/usr/local/bin:/usr/bin"
 ExecStart=/home/kousha/.local/bin/sysbar
 UnsetEnvironment=VAULT_TOKEN
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=graphical-session.target

@@ -3,16 +3,25 @@
 //! One wlr-layer-shell surface, drawn in software into shared memory (no GPU),
 //! refreshed every two seconds. A virtio GPU error in the kernel log turns the
 //! GPU tile red and is said aloud once through `say` (susu).
+//!
+//! In an incident (a GPU error, or RAM, swap or memory pressure turning red) a
+//! popup drops down with the heaviest apps and offers to close one. It must
+//! work while the system is struggling, so it lives in this already running
+//! process: nothing is started, nothing is waited on, all drawing is software,
+//! the process memory is locked, and systemd's watchdog restarts a stuck loop.
 
 mod draw;
+mod procs;
 mod stats;
 
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm,
+    delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{
@@ -23,6 +32,7 @@ use smithay_client_toolkit::{
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
+    seat::{Capability, SeatHandler, SeatState},
     shell::{
         wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
         WaylandSurface,
@@ -34,12 +44,12 @@ use smithay_client_toolkit::{
 };
 use wayland_client::{
     globals::registry_queue_init,
-    protocol::{wl_output, wl_shm, wl_surface},
-    Connection, QueueHandle,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    Connection, Dispatch, QueueHandle, WEnum,
 };
 
-use draw::{Canvas, Painter, Theme, HISTORY};
-use stats::{Collector, Metric};
+use draw::{Canvas, Painter, PopupView, Theme, HISTORY, POPUP_H, POPUP_ROWS, POPUP_W};
+use stats::{Collector, Level, Metric};
 
 /// Row height in logical pixels.
 const HEIGHT: u32 = 22;
@@ -47,10 +57,42 @@ const TICK: Duration = Duration::from_secs(2);
 /// Do not repeat the spoken GPU warning more often than this.
 const SAY_EVERY: Duration = Duration::from_secs(600);
 const SAY_TEXT: &str = "Warning: the virtual GPU just reported an error. Linux may freeze in the next few minutes. Save your work now.";
+/// After "not now", the popup stays away this long.
+const SNOOZE: Duration = Duration::from_secs(300);
+/// An app asked to quit is ended by force after this.
+const GRACE: Duration = Duration::from_secs(3);
+
+// Linux input key codes (the compositor sends these raw; no keymap is needed).
+const KEY_ESC: u32 = 1;
+const KEY_ENTER: u32 = 28;
+const KEY_KPENTER: u32 = 96;
+const KEY_UP: u32 = 103;
+const KEY_DOWN: u32 = 108;
+const BTN_LEFT: u32 = 0x110;
+
+struct Popup {
+    layer: LayerSurface,
+    configured: bool,
+    buffer: Option<Buffer>,
+    reason: String,
+    apps: Vec<procs::App>,
+    sel: usize,
+    armed: bool,
+}
+
+struct Closing {
+    key: String,
+    name: String,
+    pids: Vec<procs::Pid>,
+    since: Instant,
+}
 
 struct App {
     registry_state: RegistryState,
     output_state: OutputState,
+    seat_state: SeatState,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
     shm: Shm,
     layer: LayerSurface,
     pool: SlotPool,
@@ -65,11 +107,58 @@ struct App {
     theme: Theme,
     ticks: u64,
     last_say: Option<Instant>,
+    popup: Option<Popup>,
+    snooze_until: Option<Instant>,
+    scanner: procs::Scanner,
+    closing: Vec<Closing>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    pointer_in_popup: bool,
+    /// The popup row under the pointer.
+    hovered: Option<usize>,
+    locked: bool,
     exit: bool,
+}
+
+/// Keeps sysbar's code (and the libraries it runs) in RAM, so it still answers
+/// when memory runs out. Under pressure the kernel drops file-backed code pages
+/// first; reading them back is what makes a starved desktop freeze. Data stays
+/// unlocked: it fits the 8 MB lock limit only without it, and goes to zram at worst.
+fn lock_code() {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let mut locked = 0usize;
+    for line in maps.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 6 || f[1] != "r-xp" || !f[5].starts_with('/') {
+            continue;
+        }
+        let Some((a, b)) = f[0].split_once('-') else { continue };
+        let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+        if unsafe { libc::mlock(a as *const libc::c_void, b - a) } == 0 {
+            locked += b - a;
+        } else {
+            eprintln!("sysbar: could not lock {}: {}", f[5], std::io::Error::last_os_error());
+        }
+    }
+    eprintln!("sysbar: locked {} KB of code in RAM", locked / 1024);
+}
+
+/// Tells systemd we are alive (Type=notify with WatchdogSec). Never blocks.
+fn sd_notify(msg: &str) {
+    let Ok(path) = std::env::var("NOTIFY_SOCKET") else { return };
+    let addr = match path.strip_prefix('@') {
+        Some(name) => SocketAddr::from_abstract_name(name.as_bytes()),
+        None => SocketAddr::from_pathname(&path),
+    };
+    if let (Ok(sock), Ok(addr)) = (UnixDatagram::unbound(), addr) {
+        let _ = sock.set_nonblocking(true);
+        let _ = sock.send_to_addr(msg.as_bytes(), &addr);
+    }
 }
 
 impl App {
     fn tick(&mut self, qh: &QueueHandle<Self>) {
+        sd_notify("WATCHDOG=1");
         self.ticks += 1;
         if self.ticks % 30 == 0 {
             self.theme = Theme::load();
@@ -87,7 +176,121 @@ impl App {
             // Detached: never block drawing on speech.
             let _ = Command::new("say").arg(SAY_TEXT).spawn();
         }
+
+        self.closing.retain(|c| {
+            if !procs::any_alive(&c.pids) {
+                return false;
+            }
+            if c.since.elapsed() >= GRACE {
+                procs::kill(&c.pids);
+                return false;
+            }
+            true
+        });
+
+        if let Some(reason) = self.incident() {
+            if self.popup.is_none() && self.snooze_until.map_or(true, |t| Instant::now() >= t) {
+                self.open_popup(qh, reason);
+            } else if let Some(p) = self.popup.as_mut() {
+                p.reason = reason;
+            }
+        }
+        if self.popup.is_some() {
+            self.refresh_apps();
+            self.draw_popup();
+        }
         self.draw(qh);
+
+        if !self.locked && self.configured {
+            self.locked = true;
+            lock_code();
+        }
+    }
+
+    /// Why the popup should open now, if it should.
+    fn incident(&self) -> Option<String> {
+        if self.collector.gpu_new > 0 {
+            return Some("GPU error: the desktop may freeze soon".into());
+        }
+        self.metrics
+            .iter()
+            .find(|m| m.level == Level::Alert && matches!(m.label, "RAM" | "SWAP" | "MEM PSI"))
+            .map(|m| format!("Memory critical: {} {}", m.label, m.value))
+    }
+
+    fn open_popup(&mut self, qh: &QueueHandle<Self>, reason: String) {
+        let surface = self.compositor.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("sysbar-popup"), None);
+        layer.set_anchor(Anchor::TOP);
+        layer.set_size(POPUP_W, POPUP_H);
+        layer.set_exclusive_zone(0);
+        layer.set_margin(6, 0, 0, 0);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.wl_surface().set_buffer_scale(self.scale.max(1));
+        layer.commit();
+        self.scanner.reset();
+        self.popup = Some(Popup { layer, configured: false, buffer: None, reason, apps: Vec::new(), sel: 0, armed: false });
+        self.refresh_apps();
+    }
+
+    fn dismiss(&mut self) {
+        self.popup = None;
+        self.pointer_in_popup = false;
+        self.hovered = None;
+        self.snooze_until = Some(Instant::now() + SNOOZE);
+    }
+
+    fn refresh_apps(&mut self) {
+        let Some(p) = self.popup.as_mut() else { return };
+        let selected = p.apps.get(p.sel).map(|a| a.key.clone());
+        let mut apps = self.scanner.scan(POPUP_ROWS + self.closing.len());
+        apps.retain(|a| !self.closing.iter().any(|c| c.key == a.key));
+        apps.truncate(POPUP_ROWS);
+        match selected.and_then(|k| apps.iter().position(|a| a.key == k)) {
+            Some(i) => p.sel = i,
+            None => {
+                p.sel = p.sel.min(apps.len().saturating_sub(1));
+                p.armed = false;
+            }
+        }
+        p.apps = apps;
+    }
+
+    /// First Enter (or click) arms the selected app, the second closes it.
+    fn choose(&mut self) {
+        let Some(p) = self.popup.as_mut() else { return };
+        let Some(a) = p.apps.get(p.sel) else { return };
+        if !p.armed {
+            p.armed = true;
+        } else {
+            procs::terminate(&a.pids);
+            self.closing.push(Closing { key: a.key.clone(), name: a.name.clone(), pids: a.pids.clone(), since: Instant::now() });
+            p.apps.remove(p.sel);
+            p.sel = p.sel.min(p.apps.len().saturating_sub(1));
+            p.armed = false;
+        }
+        self.draw_popup();
+    }
+
+    fn select(&mut self, i: usize) {
+        if let Some(p) = self.popup.as_mut() {
+            if i < p.apps.len() && i != p.sel {
+                p.sel = i;
+                p.armed = false;
+                self.draw_popup();
+            }
+        }
+    }
+
+    fn hover(&mut self, y: f64) {
+        if !self.pointer_in_popup {
+            return;
+        }
+        let rows = self.popup.as_ref().map_or(0, |p| p.apps.len());
+        self.hovered = draw::popup_row_at(y, rows);
+        if let Some(i) = self.hovered {
+            self.select(i);
+        }
     }
 
     fn draw(&mut self, _qh: &QueueHandle<Self>) {
@@ -109,6 +312,35 @@ impl App {
             self.buffer = Some(buffer);
         }
     }
+
+    fn draw_popup(&mut self) {
+        let s = self.scale.max(1);
+        let Some(p) = self.popup.as_mut() else { return };
+        if !p.configured {
+            return;
+        }
+        let (w, h) = (POPUP_W as i32 * s, POPUP_H as i32 * s);
+        let Ok((buffer, data)) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
+        let status = match self.closing.last() {
+            Some(c) => format!("Closing {}\u{2026}", c.name),
+            None => String::new(),
+        };
+        let view = PopupView { reason: &p.reason, apps: &p.apps, sel: p.sel, armed: p.armed, status: &status };
+        let mut cv = Canvas { buf: data, w, h };
+        draw::render_popup(&mut cv, &mut self.painter, &self.theme, &view, s);
+
+        let surface = p.layer.wl_surface();
+        surface.set_buffer_scale(s);
+        surface.damage_buffer(0, 0, w, h);
+        if buffer.attach_to(surface).is_ok() {
+            p.layer.commit();
+            p.buffer = Some(buffer);
+        }
+    }
+
+    fn is_popup(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.popup.as_ref().is_some_and(|p| p.layer.wl_surface() == surface)
+    }
 }
 
 impl CompositorHandler for App {
@@ -116,6 +348,7 @@ impl CompositorHandler for App {
         if new_factor != self.scale {
             self.scale = new_factor;
             self.draw(qh);
+            self.draw_popup();
         }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
@@ -125,6 +358,7 @@ impl CompositorHandler for App {
             if info.scale_factor != self.scale {
                 self.scale = info.scale_factor;
                 self.draw(qh);
+                self.draw_popup();
             }
         }
     }
@@ -141,13 +375,90 @@ impl OutputHandler for App {
 }
 
 impl LayerShellHandler for App {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.exit = true;
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.is_popup(layer.wl_surface()) {
+            self.popup = None;
+        } else {
+            self.exit = true;
+        }
     }
-    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &LayerSurface, configure: LayerSurfaceConfigure, _: u32) {
+    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _: u32) {
+        if self.is_popup(layer.wl_surface()) {
+            if let Some(p) = self.popup.as_mut() {
+                p.configured = true;
+            }
+            self.draw_popup();
+            return;
+        }
         self.width = configure.new_size.0;
         self.configured = true;
         self.draw(qh);
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = Some(seat.get_keyboard(qh, ()));
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = Some(seat.get_pointer(qh, ()));
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard {
+            if let Some(k) = self.keyboard.take() {
+                k.release();
+            }
+        }
+        if capability == Capability::Pointer {
+            if let Some(p) = self.pointer.take() {
+                p.release();
+            }
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
+    fn event(app: &mut Self, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        // Keys reach us only while the popup has keyboard focus. The keymap fd
+        // in the Keymap event is closed when the event is dropped.
+        let wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } = event else { return };
+        let Some(sel) = app.popup.as_ref().map(|p| p.sel) else { return };
+        match key {
+            KEY_ESC => app.dismiss(),
+            KEY_ENTER | KEY_KPENTER => app.choose(),
+            KEY_UP => app.select(sel.saturating_sub(1)),
+            KEY_DOWN => app.select(sel + 1),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for App {
+    fn event(app: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_pointer::Event::Enter { surface, surface_y, .. } => {
+                app.pointer_in_popup = app.is_popup(&surface);
+                app.hover(surface_y);
+            }
+            wl_pointer::Event::Leave { .. } => {
+                app.pointer_in_popup = false;
+                app.hovered = None;
+            }
+            wl_pointer::Event::Motion { surface_y, .. } => app.hover(surface_y),
+            wl_pointer::Event::Button { button: BTN_LEFT, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+                if app.pointer_in_popup && app.hovered.is_some() {
+                    app.choose();
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -161,13 +472,14 @@ impl ProvidesRegistryState for App {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 delegate_compositor!(App);
 delegate_output!(App);
 delegate_shm!(App);
 delegate_layer!(App);
+delegate_seat!(App);
 delegate_registry!(App);
 
 fn load_font() -> ab_glyph::FontVec {
@@ -191,6 +503,16 @@ fn main() {
         println!("kmsg records read: {}", c.kmsg_records);
         return;
     }
+    // `sysbar --apps`: what the popup would offer right now.
+    if std::env::args().any(|a| a == "--apps") {
+        let mut s = procs::Scanner::new();
+        s.scan(POPUP_ROWS);
+        std::thread::sleep(Duration::from_secs(1));
+        for a in s.scan(POPUP_ROWS) {
+            println!("{:<16} x{:<3} {:>6}M {:>5.1}% gpu={} {}", a.name, a.count, a.rss >> 20, a.cpu.unwrap_or(0.0), a.gpu, a.key);
+        }
+        return;
+    }
 
     let conn = Connection::connect_to_env().expect("sysbar: no Wayland display");
     let (globals, event_queue) = registry_queue_init::<App>(&conn).expect("sysbar: registry");
@@ -208,10 +530,18 @@ fn main() {
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.commit();
 
-    let pool = SlotPool::new(512 * 1024, &shm).expect("sysbar: shm pool");
+    // Room for the row and the popup, so an incident needs no new memory to draw.
+    let pool = SlotPool::new(4 * 1024 * 1024, &shm).expect("sysbar: shm pool");
+    let font = load_font();
+    // `say` is started and forgotten; let the kernel reap it.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+
     let mut app = App {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
+        seat_state: SeatState::new(&globals, &qh),
+        compositor,
+        layer_shell,
         shm,
         layer,
         pool,
@@ -222,12 +552,26 @@ fn main() {
         collector: Collector::new(),
         metrics: Vec::new(),
         history: Vec::new(),
-        painter: Painter::new(load_font()),
+        painter: Painter::new(font),
         theme: Theme::load(),
         ticks: 0,
         last_say: None,
+        popup: None,
+        snooze_until: None,
+        scanner: procs::Scanner::new(),
+        closing: Vec::new(),
+        keyboard: None,
+        pointer: None,
+        pointer_in_popup: false,
+        hovered: None,
+        locked: false,
         exit: false,
     };
+    // SYSBAR_TEST_POPUP="text": open the popup at start, to see how it looks;
+    // with SYSBAR_TEST_ONLY=name it offers only scopes with that name (dummies).
+    if let Ok(reason) = std::env::var("SYSBAR_TEST_POPUP") {
+        app.open_popup(&qh, reason);
+    }
 
     let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("sysbar: event loop");
     WaylandSource::new(conn.clone(), event_queue).insert(event_loop.handle()).expect("sysbar: wayland source");
@@ -240,6 +584,7 @@ fn main() {
         })
         .expect("sysbar: timer");
 
+    sd_notify("READY=1");
     while !app.exit {
         event_loop.dispatch(None, &mut app).expect("sysbar: dispatch");
     }

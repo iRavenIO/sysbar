@@ -1,0 +1,269 @@
+//! Software drawing into an ARGB8888 shm buffer: rectangles, bars and text.
+
+use std::collections::HashMap;
+use std::fs;
+
+use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+
+use crate::stats::{Level, Metric, Scale};
+
+/// Samples kept per chart (2 s apart: two minutes).
+pub const HISTORY: usize = 60;
+
+/// Colours as 0xAARRGGBB, taken from the current Omarchy theme.
+pub struct Theme {
+    pub bg: u32,
+    pub sep: u32,
+    pub label: u32,
+    pub fg: u32,
+    pub ok: u32,
+    pub warn: u32,
+    pub alert: u32,
+}
+
+fn hex(map: &HashMap<String, u32>, key: &str, fallback: u32) -> u32 {
+    map.get(key).copied().unwrap_or(fallback)
+}
+
+impl Theme {
+    pub fn load() -> Self {
+        let mut map = HashMap::new();
+        let path = std::env::var("HOME").unwrap_or_default() + "/.local/state/omarchy/current/theme/colors.toml";
+        for line in fs::read_to_string(path).unwrap_or_default().lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim().trim_matches('"');
+            if let Some(h) = v.strip_prefix('#') {
+                if let Ok(rgb) = u32::from_str_radix(h, 16) {
+                    map.insert(k.trim().to_string(), 0xff00_0000 | rgb);
+                }
+            }
+        }
+        Theme {
+            bg: hex(&map, "dark_background", 0xff16_1622),
+            sep: hex(&map, "lighter_background", 0xff31_3244),
+            label: hex(&map, "dark_foreground", 0xff6c_7086),
+            fg: hex(&map, "foreground", 0xffcd_d6f4),
+            ok: hex(&map, "accent", 0xff89_b4fa),
+            warn: hex(&map, "yellow", 0xfff9_e2af),
+            alert: hex(&map, "red", 0xfff3_8ba8),
+        }
+    }
+
+    pub fn level(&self, l: Level) -> u32 {
+        match l {
+            Level::Ok => self.ok,
+            Level::Warn => self.warn,
+            Level::Alert => self.alert,
+        }
+    }
+}
+
+pub struct Canvas<'a> {
+    pub buf: &'a mut [u8],
+    pub w: i32,
+    pub h: i32,
+}
+
+fn mix(dst: u32, src: u32, a: u32) -> u32 {
+    let ch = |s: u32| -> u32 {
+        let d = (dst >> s) & 0xff;
+        let c = (src >> s) & 0xff;
+        ((c * a + d * (255 - a)) / 255) << s
+    };
+    0xff00_0000 | ch(16) | ch(8) | ch(0)
+}
+
+impl Canvas<'_> {
+    fn px(&mut self, x: i32, y: i32) -> Option<&mut [u8]> {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return None;
+        }
+        let i = ((y * self.w + x) * 4) as usize;
+        Some(&mut self.buf[i..i + 4])
+    }
+
+    pub fn blend(&mut self, x: i32, y: i32, color: u32, alpha: u32) {
+        if let Some(p) = self.px(x, y) {
+            let dst = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            p.copy_from_slice(&mix(dst, color, alpha).to_le_bytes());
+        }
+    }
+
+    pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        let bytes = color.to_le_bytes();
+        for yy in y.max(0)..(y + h).min(self.h) {
+            for xx in x.max(0)..(x + w).min(self.w) {
+                let i = ((yy * self.w + xx) * 4) as usize;
+                self.buf[i..i + 4].copy_from_slice(&bytes);
+            }
+        }
+    }
+
+    pub fn fill_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u32) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                self.blend(xx, yy, color, alpha);
+            }
+        }
+    }
+}
+
+/// A rasterised glyph: offset from the pen (x) and from the baseline (y), size, coverage, advance.
+#[derive(Clone)]
+struct Glyph {
+    dx: i32,
+    dy: i32,
+    w: usize,
+    h: usize,
+    coverage: Vec<u8>,
+    advance: f32,
+}
+
+/// Text drawing with glyphs rasterised on first use and cached (ab_glyph parses
+/// the font lazily, so a large Nerd Font costs only the glyphs actually drawn).
+pub struct Painter {
+    font: FontVec,
+    px: f32,
+    cache: HashMap<char, Glyph>,
+}
+
+impl Painter {
+    pub fn new(font: FontVec) -> Self {
+        Painter { font, px: 0.0, cache: HashMap::new() }
+    }
+
+    pub fn set_size(&mut self, px: f32) {
+        if px != self.px {
+            self.px = px;
+            self.cache.clear();
+        }
+    }
+
+    fn glyph(&mut self, c: char) -> Glyph {
+        let (font, px) = (&self.font, self.px);
+        self.cache
+            .entry(c)
+            .or_insert_with(|| {
+                let scaled = font.as_scaled(PxScale::from(px));
+                let id = font.glyph_id(c);
+                let advance = scaled.h_advance(id);
+                let Some(outline) = font.outline_glyph(id.with_scale_and_position(px, point(0.0, 0.0))) else {
+                    return Glyph { dx: 0, dy: 0, w: 0, h: 0, coverage: Vec::new(), advance };
+                };
+                let b = outline.px_bounds();
+                let (w, h) = (b.width() as usize, b.height() as usize);
+                let mut coverage = vec![0u8; w * h];
+                outline.draw(|x, y, v| {
+                    if let Some(c) = coverage.get_mut(y as usize * w + x as usize) {
+                        *c = (v.clamp(0.0, 1.0) * 255.0) as u8;
+                    }
+                });
+                Glyph { dx: b.min.x as i32, dy: b.min.y as i32, w, h, coverage, advance }
+            })
+            .clone()
+    }
+
+    /// Draws `text` with its baseline at `base`; returns the pen position after it.
+    pub fn text(&mut self, cv: &mut Canvas, x: i32, base: i32, text: &str, color: u32) -> i32 {
+        let mut pen = x as f32;
+        for c in text.chars() {
+            let g = self.glyph(c);
+            let (gx, gy) = (pen.round() as i32 + g.dx, base + g.dy);
+            for row in 0..g.h {
+                for col in 0..g.w {
+                    let a = g.coverage[row * g.w + col] as u32;
+                    if a > 0 {
+                        cv.blend(gx + col as i32, gy + row as i32, color, a);
+                    }
+                }
+            }
+            pen += g.advance;
+        }
+        pen.ceil() as i32
+    }
+
+    pub fn ascent(&self) -> f32 {
+        self.font.as_scaled(PxScale::from(self.px)).ascent()
+    }
+}
+
+/// A line from (x0, y0) to (x1, y1), `t` pixels thick.
+fn line(cv: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, t: i32, color: u32) {
+    let steps = (x1 - x0).abs().max((y1 - y0).abs()).ceil().max(1.0) as i32;
+    for k in 0..=steps {
+        let f = k as f32 / steps as f32;
+        let (x, y) = (x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
+        cv.fill(x.round() as i32 - t / 2, y.round() as i32 - t / 2, t, t, color);
+    }
+}
+
+/// Paints the whole row: one equal tile per metric, label + value, then a line chart.
+/// `history[i]` holds the samples of metric i, oldest first, each with one value per series.
+pub fn render(cv: &mut Canvas, p: &mut Painter, theme: &Theme, metrics: &[Metric], history: &[Vec<Vec<f32>>], scale: i32, blink: bool) {
+    cv.fill(0, 0, cv.w, cv.h, theme.bg);
+    if metrics.is_empty() {
+        return;
+    }
+    let s = scale;
+    let pad = 8 * s;
+    p.set_size(12.0 * s as f32);
+    let base = ((cv.h as f32 + p.ascent() * 0.72) / 2.0).round() as i32;
+    let tile_w = cv.w / metrics.len() as i32;
+
+    for (i, m) in metrics.iter().enumerate() {
+        let x0 = i as i32 * tile_w;
+        if m.level == Level::Alert && blink {
+            cv.fill_alpha(x0, 0, tile_w, cv.h, theme.alert, 70);
+        }
+        if i > 0 {
+            cv.fill(x0, 4 * s, s, cv.h - 8 * s, theme.sep);
+        }
+        let mut x = p.text(cv, x0 + pad, base, m.label, theme.label);
+        let value_color = if m.level == Level::Ok { theme.fg } else { theme.level(m.level) };
+        x = p.text(cv, x + 5 * s, base, &m.value, value_color);
+
+        // Chart: what is left of the tile, newest sample on the right edge.
+        let cx = x + 8 * s;
+        let cw = x0 + tile_w - pad - cx;
+        let (cy, ch) = (4 * s, cv.h - 8 * s);
+        let hist = &history[i];
+        if cw < 8 * s || hist.is_empty() {
+            continue;
+        }
+        cv.fill_alpha(cx, cy, cw, ch, theme.sep, 90);
+        let top = match m.scale {
+            Scale::Fixed(v) => v,
+            Scale::Auto { floor } => hist.iter().flatten().fold(floor, |a, &b| a.max(b)),
+        }
+        .max(f32::MIN_POSITIVE);
+        let step = cw as f32 / (HISTORY - 1) as f32;
+        let first = (HISTORY - hist.len()) as f32;
+        let point = |j: usize, v: f32| {
+            let px = cx as f32 + (first + j as f32) * step;
+            let py = (cy + ch - s) as f32 - (v / top).clamp(0.0, 1.0) * (ch - 2 * s) as f32;
+            (px, py)
+        };
+        // Later series are drawn on top; the first one also gets a soft fill below it.
+        for k in (0..m.series.len()).rev() {
+            let color = m.colors[k.min(m.colors.len() - 1)];
+            let pts: Vec<(f32, f32)> = hist.iter().enumerate().map(|(j, v)| point(j, v.get(k).copied().unwrap_or(0.0))).collect();
+            if k == 0 {
+                for w in pts.windows(2) {
+                    let (ax, ay) = w[0];
+                    let (bx, by) = w[1];
+                    for xx in ax.round() as i32..bx.round() as i32 {
+                        let f = (xx as f32 - ax) / (bx - ax).max(1.0);
+                        let yy = (ay + (by - ay) * f).round() as i32;
+                        cv.fill_alpha(xx, yy, 1, cy + ch - yy, color, 40);
+                    }
+                }
+            }
+            if pts.len() == 1 {
+                cv.fill(pts[0].0 as i32 - s, pts[0].1 as i32 - s / 2, s, s, color);
+            }
+            for w in pts.windows(2) {
+                line(cv, w[0].0, w[0].1, w[1].0, w[1].1, s, color);
+            }
+        }
+    }
+}

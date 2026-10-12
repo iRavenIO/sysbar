@@ -11,6 +11,12 @@ NotifyAccess=main
 WatchdogSec=10
 Environment="PATH=/home/kousha/.local/bin:/usr/local/bin:/usr/bin"
 ExecStart=/home/kousha/.local/bin/sysbar
+# Highest priority (nice -20, real time, OOM -1000, whole memory locked) from
+# the root helper (contrib/install-boost.sh); without it sysbar runs normally.
+ExecStartPost=-/usr/bin/sudo -n /usr/local/sbin/sysbar-boost $MAINPID
+# First claim on CPU and disk among this user's services.
+CPUWeight=10000
+IOWeight=10000
 UnsetEnvironment=VAULT_TOKEN
 Restart=always
 RestartSec=2

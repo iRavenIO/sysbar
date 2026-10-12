@@ -1,0 +1,27 @@
+#!/bin/sh
+# sysbar-boost PID: gives the running sysbar the highest priority, so the row
+# and the incident popup still answer when the system is struggling. Runs as
+# root through sudo; it acts only on a process whose program is the calling
+# user's ~/.local/bin/sysbar and that belongs to that user.
+set -eu
+pid=${1:?usage: sysbar-boost PID}
+case $pid in *[!0-9]*) echo "sysbar-boost: bad pid" >&2; exit 2 ;; esac
+user=${SUDO_USER:?sysbar-boost: run through sudo}
+home=$(getent passwd "$user" | cut -d: -f6)
+exe=$(readlink "/proc/$pid/exe") || { echo "sysbar-boost: no process $pid" >&2; exit 1; }
+owner=$(stat -c %U "/proc/$pid")
+if [ "$exe" != "$home/.local/bin/sysbar" ] || [ "$owner" != "$user" ]; then
+	echo "sysbar-boost: $pid is not $user's sysbar" >&2
+	exit 1
+fi
+renice -n -20 -p "$pid" >/dev/null
+# Real-time round robin for every thread. The kernel still keeps 5% of each
+# second for normal tasks (sched_rt_runtime_us), so a stuck loop cannot take the CPU.
+for t in /proc/"$pid"/task/*; do
+	chrt -r -p 10 "${t##*/}" >/dev/null
+done
+ionice -c 1 -n 0 -p "$pid"
+echo -1000 >"/proc/$pid/oom_score_adj"
+# Room to lock all of sysbar's memory; sysbar notices the new limit on its next tick.
+prlimit --pid "$pid" --memlock=536870912:536870912
+echo "sysbar-boost: $pid boosted"

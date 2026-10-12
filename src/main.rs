@@ -139,7 +139,12 @@ struct App {
     pointer_in_popup: bool,
     /// The popup row under the pointer.
     hovered: Option<usize>,
+    /// The code is locked in RAM.
     locked: bool,
+    /// Everything is locked in RAM (needs the raised limit from sysbar-boost).
+    locked_all: bool,
+    /// The lock limit the last whole lock was tried with.
+    tried_limit: u64,
     exit: bool,
 }
 
@@ -221,6 +226,30 @@ fn lock_code() {
     eprintln!("sysbar: locked {} KB of code in RAM", locked / 1024);
 }
 
+/// The lock limit every user gets; sysbar-boost raises sysbar's above it.
+const DEFAULT_MEMLOCK: u64 = 8 << 20;
+
+fn memlock_limit() -> u64 {
+    let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut r) } != 0 {
+        return 0;
+    }
+    r.rlim_cur as u64
+}
+
+/// Locks all of sysbar's memory, now and later, so nothing it needs in an
+/// incident can be paged out. Pages are locked as they are first touched
+/// (MCL_ONFAULT), so reserved but unused space costs no RAM.
+fn lock_all() -> bool {
+    let ok = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) } == 0;
+    if ok {
+        eprintln!("sysbar: all memory locked in RAM");
+    } else {
+        eprintln!("sysbar: could not lock all memory: {}", std::io::Error::last_os_error());
+    }
+    ok
+}
+
 /// Tells systemd we are alive (Type=notify with WatchdogSec). Never blocks.
 fn sd_notify(msg: &str) {
     let Ok(path) = std::env::var("NOTIFY_SOCKET") else { return };
@@ -280,9 +309,16 @@ impl App {
         }
         self.draw(qh);
 
-        if !self.locked && self.configured {
-            self.locked = true;
-            lock_code();
+        if self.configured && !self.locked_all {
+            let limit = memlock_limit();
+            if limit > DEFAULT_MEMLOCK && limit != self.tried_limit {
+                self.tried_limit = limit;
+                self.locked_all = lock_all();
+            }
+            if !self.locked_all && !self.locked {
+                self.locked = true;
+                lock_code();
+            }
         }
     }
 
@@ -624,6 +660,10 @@ fn main() {
         return;
     }
 
+    // One malloc arena: the side threads then reserve no 64 MB arenas of their
+    // own, which keeps the whole-memory lock small.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+
     let conn = Connection::connect_to_env().expect("sysbar: no Wayland display");
     let (globals, event_queue) = registry_queue_init::<App>(&conn).expect("sysbar: registry");
     let qh = event_queue.handle();
@@ -669,6 +709,8 @@ fn main() {
         pointer_in_popup: false,
         hovered: None,
         locked: false,
+        locked_all: false,
+        tried_limit: 0,
         exit: false,
     };
     // SYSBAR_TEST_POPUP="text": open the popup at start, to see how it looks;

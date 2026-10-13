@@ -1,9 +1,15 @@
 //! Reads system state from /proc, statvfs and /dev/kmsg. No subprocesses.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Once a metric goes into alert, keep showing it as alert until it has been
+/// back to normal for this long. Stops the flashing from flapping and lets a
+/// slow-decaying number (the load average) settle before the tile calms down.
+const ALERT_HOLD: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -58,6 +64,12 @@ pub struct Collector {
     pub gpu_errors: u32,
     /// GPU errors that arrived since the previous sample.
     pub gpu_new: u32,
+    /// When each metric was last genuinely in alert, so a display alert can be
+    /// held for ALERT_HOLD after it recovers.
+    alert_hold: HashMap<&'static str, Instant>,
+    /// The raw memory-critical reason at the last sample, before the hold is
+    /// applied — the incident popup follows real memory state, not the hold.
+    pub mem_incident: Option<String>,
 }
 
 fn level(v: f32, warn: f32, alert: f32) -> Level {
@@ -155,7 +167,7 @@ impl Collector {
             .open("/dev/kmsg")
             .ok();
         let pattern = std::env::var("SYSBAR_GPU_PATTERN").unwrap_or_else(|_| "virtio_gpu".into());
-        let mut c = Collector { prev_cpu: None, prev_net: None, cpu_hot: 0, ncpu, kmsg, pattern, kmsg_records: 0, gpu_errors: 0, gpu_new: 0 };
+        let mut c = Collector { prev_cpu: None, prev_net: None, cpu_hot: 0, ncpu, kmsg, pattern, kmsg_records: 0, gpu_errors: 0, gpu_new: 0, alert_hold: HashMap::new(), mem_incident: None };
         // Count what this boot already logged, without calling it new.
         c.read_kmsg();
         c.gpu_new = 0;
@@ -334,7 +346,35 @@ impl Collector {
             level: if self.gpu_errors > 0 { Level::Alert } else { Level::Ok },
         });
 
+        // The incident popup tracks real memory state, so read it before the hold.
+        self.mem_incident = out
+            .iter()
+            .find(|m| m.level == Level::Alert && matches!(m.label, "RAM" | "SWAP" | "MEM PSI"))
+            .map(|m| format!("Memory critical: {} {}", m.label, m.value));
+
+        // Hold the display alert for ALERT_HOLD after a metric recovers, so the
+        // tile keeps flashing until it has been normal for five minutes.
+        let now = Instant::now();
+        for m in &mut out {
+            m.level = self.hold(m.label, m.level, now);
+        }
+
         out
+    }
+
+    /// The level to display for one metric: a genuine alert passes through and
+    /// is remembered; once it recovers it still reads as alert until ALERT_HOLD
+    /// has elapsed, then it is released to its real level.
+    fn hold(&mut self, label: &'static str, level: Level, now: Instant) -> Level {
+        if level == Level::Alert {
+            self.alert_hold.insert(label, now);
+            Level::Alert
+        } else if self.alert_hold.get(label).is_some_and(|t| now.duration_since(*t) < ALERT_HOLD) {
+            Level::Alert
+        } else {
+            self.alert_hold.remove(label);
+            level
+        }
     }
 }
 
@@ -350,5 +390,25 @@ mod tests {
         assert!(!is_gpu_error("3,5,6,-;usb 1-1: ERROR -32\n", "virtio_gpu"));
         // The prefix must not count: only the message part is matched.
         assert!(!is_gpu_error("3,5,6,ERROR=virtio_gpu;all fine\n", "virtio_gpu"));
+    }
+
+    #[test]
+    fn alert_is_held_then_released() {
+        let mut c = Collector::new();
+        let t0 = Instant::now();
+        // A genuine alert shows as alert and is remembered.
+        assert_eq!(c.hold("LOAD", Level::Alert, t0), Level::Alert);
+        // Recovered, but inside the hold window: still shown as alert (keeps flashing).
+        assert_eq!(c.hold("LOAD", Level::Ok, t0 + Duration::from_secs(240)), Level::Alert);
+        // A brief dip does not reset the clock; still held just before the window ends.
+        assert_eq!(c.hold("LOAD", Level::Warn, t0 + Duration::from_secs(299)), Level::Alert);
+        // Past the window: released to the real level.
+        assert_eq!(c.hold("LOAD", Level::Ok, t0 + Duration::from_secs(301)), Level::Ok);
+        // Stays released once clear.
+        assert_eq!(c.hold("LOAD", Level::Warn, t0 + Duration::from_secs(400)), Level::Warn);
+        // A fresh alert re-arms the hold from its own moment.
+        assert_eq!(c.hold("LOAD", Level::Alert, t0 + Duration::from_secs(500)), Level::Alert);
+        assert_eq!(c.hold("LOAD", Level::Ok, t0 + Duration::from_secs(799)), Level::Alert);
+        assert_eq!(c.hold("LOAD", Level::Ok, t0 + Duration::from_secs(801)), Level::Ok);
     }
 }

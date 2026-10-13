@@ -58,7 +58,7 @@ use wayland_client::{
 };
 
 use draw::{Canvas, Painter, PopupView, Theme, HISTORY, POPUP_H, POPUP_ROWS, POPUP_W};
-use stats::{Collector, Level, Metric};
+use stats::{Collector, Metric};
 
 /// Row height in logical pixels.
 const HEIGHT: u32 = 22;
@@ -327,10 +327,7 @@ impl App {
         if self.collector.gpu_new > 0 {
             return Some("GPU error: the desktop may freeze soon".into());
         }
-        self.metrics
-            .iter()
-            .find(|m| m.level == Level::Alert && matches!(m.label, "RAM" | "SWAP" | "MEM PSI"))
-            .map(|m| format!("Memory critical: {} {}", m.label, m.value))
+        self.collector.mem_incident.clone()
     }
 
     fn open_popup(&mut self, qh: &QueueHandle<Self>, reason: String) {

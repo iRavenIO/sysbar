@@ -1,0 +1,44 @@
+# What sysbar never closes, for any user. Read by sysbar (to show these rows
+# locked) and by sysbar-close (which refuses them), from the installed copy
+# /usr/local/share/sysbar/core.txt. One rule per line:
+#   comm NAME     a process name as in /proc/PID/comm
+#   unit PATTERN  a systemd unit; a trailing * matches any rest
+comm systemd
+comm systemd-journal
+comm systemd-udevd
+comm systemd-logind
+comm systemd-resolve
+comm systemd-network
+comm systemd-userdbd
+comm systemd-userwor
+comm dbus-broker
+comm dbus-broker-lau
+comm dbus-daemon
+comm polkitd
+comm sshd
+comm sshd-session
+comm NetworkManager
+comm wpa_supplicant
+comm iwd
+comm tailscaled
+comm sddm
+comm sddm-helper
+comm login
+comm agetty
+comm sudo
+comm Hyprland
+comm Xwayland
+comm sysbar
+comm sysbar-close
+unit systemd-*
+unit dbus*
+unit polkit*
+unit sshd*
+unit NetworkManager*
+unit wpa_supplicant*
+unit iwd*
+unit tailscaled*
+unit sddm*
+unit getty@*
+unit user@*
+unit user-runtime-dir@*

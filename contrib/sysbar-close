@@ -1,0 +1,51 @@
+#!/bin/sh
+# sysbar-close term|kill PID START | stop UNIT
+# Closes a process or system service of another user (root) for sysbar's
+# process list. Runs as root through sudo, without a password, so it guards
+# itself: never PID 1 or a kernel thread, never a process or unit named in
+# /usr/local/share/sysbar/core.txt, and a PID only when its start time still
+# matches (a reused PID is never hit). Every close is logged to the journal.
+set -eu
+core=/usr/local/share/sysbar/core.txt
+user=${SUDO_USER:?sysbar-close: run through sudo}
+die() { echo "sysbar-close: $*" >&2; exit 1; }
+is_core() { # kind name
+	while read -r kind pat; do
+		[ "$kind" = "$1" ] || continue
+		# shellcheck disable=SC2254
+		case $2 in $pat) return 0 ;; esac
+	done <"$core"
+	return 1
+}
+[ -r "$core" ] || die "no $core"
+action=${1:-}
+case $action in
+term | kill)
+	pid=${2:?usage: sysbar-close term|kill PID START}
+	start=${3:?usage: sysbar-close term|kill PID START}
+	case $pid$start in *[!0-9]*) die "bad pid or start" ;; esac
+	[ "$pid" -gt 2 ] || die "refused: pid $pid"
+	stat=$(cat "/proc/$pid/stat" 2>/dev/null) || die "no process $pid"
+	comm=$(cat "/proc/$pid/comm")
+	# Fields after "comm) ": state ppid ... starttime is the 20th.
+	# shellcheck disable=SC2086
+	set -- ${stat##*) }
+	ppid=$2
+	shift 19
+	[ "$1" = "$start" ] || die "pid $pid was reused"
+	[ "$ppid" != 2 ] && readlink "/proc/$pid/exe" >/dev/null 2>&1 || die "refused: kernel thread $comm"
+	! is_core comm "$comm" || die "refused: $comm is core"
+	sig=$(echo "$action" | tr a-z A-Z)
+	logger -t sysbar-close "$user sent $sig to $pid ($comm)"
+	kill "-$sig" "$pid"
+	;;
+stop)
+	unit=${2:?usage: sysbar-close stop UNIT}
+	case $unit in *[!A-Za-z0-9@._:-]* | -*) die "bad unit" ;; esac
+	case $unit in *.service) ;; *) die "not a service: $unit" ;; esac
+	! is_core unit "$unit" || die "refused: $unit is core"
+	logger -t sysbar-close "$user stopped $unit"
+	exec systemctl stop --no-block "$unit"
+	;;
+*) die "usage: sysbar-close term|kill PID START | stop UNIT" ;;
+esac

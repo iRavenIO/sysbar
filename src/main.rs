@@ -5,7 +5,8 @@
 //! GPU tile red and is said aloud once through `say` (susu).
 //!
 //! In an incident (a GPU error, or RAM, swap or memory pressure turning red) a
-//! popup drops down with where RAM and CPU go and offers to close an app. It must
+//! popup drops down with everything running, grouped, and offers to close
+//! any of it that is safe to close. It must
 //! work while the system is struggling, so it lives in this already running
 //! process: nothing is started, nothing is waited on, all drawing is software,
 //! the process memory is locked, and systemd's watchdog restarts a stuck loop.
@@ -21,6 +22,7 @@ mod draw;
 mod procs;
 mod stats;
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
@@ -65,7 +67,7 @@ const HEIGHT: u32 = 22;
 /// The Omarchy bar's layer namespace; the row must be made after it.
 const BAR_NAMESPACE: &str = "omarchy-bar";
 /// The popup's title when it is opened by hand.
-const SHOW_REASON: &str = "Where RAM and CPU go right now";
+const SHOW_REASON: &str = "Everything running, heaviest first";
 
 /// What the side threads tell the event loop.
 enum Note {
@@ -89,6 +91,12 @@ const KEY_ENTER: u32 = 28;
 const KEY_KPENTER: u32 = 96;
 const KEY_UP: u32 = 103;
 const KEY_DOWN: u32 = 108;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const KEY_HOME: u32 = 102;
+const KEY_END: u32 = 107;
+const KEY_PAGEUP: u32 = 104;
+const KEY_PAGEDOWN: u32 = 109;
 const BTN_LEFT: u32 = 0x110;
 
 struct Popup {
@@ -97,9 +105,17 @@ struct Popup {
     buffer: Option<Buffer>,
     reason: String,
     snap: procs::Snapshot,
-    /// The selected row; always a closable one while any is listed.
+    /// Keys of the open groups.
+    open: HashSet<String>,
+    /// The selected row, by index into the rows in view and by key, so it
+    /// stays on the same thing when the list is scanned again.
     sel: usize,
+    sel_key: Option<String>,
+    /// First row in view.
+    scroll: usize,
     armed: bool,
+    /// Why the selected row cannot be closed, after Enter on it.
+    note: Option<&'static str>,
     /// Opened by hand: closing it starts no snooze.
     manual: bool,
 }
@@ -107,6 +123,7 @@ struct Popup {
 struct Closing {
     key: String,
     name: String,
+    acts: Vec<procs::Act>,
     pids: Vec<procs::Pid>,
     since: Instant,
 }
@@ -147,6 +164,18 @@ struct App {
     /// The lock limit the last whole lock was tried with.
     tried_limit: u64,
     exit: bool,
+}
+
+/// The first row in view, moved only as far as needed to show `sel`.
+fn keep_in_view(sel: usize, scroll: usize, rows: usize) -> usize {
+    let scroll = scroll.min(rows.saturating_sub(POPUP_ROWS));
+    if sel < scroll {
+        sel
+    } else if sel >= scroll + POPUP_ROWS {
+        sel + 1 - POPUP_ROWS
+    } else {
+        scroll
+    }
 }
 
 /// The row's layer surface: a full-width strip at the top that windows keep clear of.
@@ -290,7 +319,7 @@ impl App {
                 return false;
             }
             if c.since.elapsed() >= GRACE {
-                procs::kill(&c.pids);
+                procs::kill(&c.acts);
                 return false;
             }
             true
@@ -342,7 +371,20 @@ impl App {
         layer.wl_surface().set_buffer_scale(self.scale.max(1));
         layer.commit();
         self.scanner.reset();
-        self.popup = Some(Popup { layer, configured: false, buffer: None, reason, snap: procs::Snapshot { rows: Vec::new(), ram: 0, cpu: None }, sel: 0, armed: false, manual: false });
+        self.popup = Some(Popup {
+            layer,
+            configured: false,
+            buffer: None,
+            reason,
+            snap: procs::Snapshot::empty(),
+            open: HashSet::new(),
+            sel: 0,
+            sel_key: None,
+            scroll: 0,
+            armed: false,
+            note: None,
+            manual: false,
+        });
         self.refresh_apps();
     }
 
@@ -369,57 +411,101 @@ impl App {
 
     fn refresh_apps(&mut self) {
         let Some(p) = self.popup.as_mut() else { return };
-        let selected = p.snap.rows.get(p.sel).filter(|a| a.closable).map(|a| a.key.clone());
         let closing: Vec<String> = self.closing.iter().map(|c| c.key.clone()).collect();
-        p.snap = self.scanner.scan(POPUP_ROWS, &closing);
-        let rows = &p.snap.rows;
-        match selected.and_then(|k| rows.iter().position(|a| a.key == k)) {
+        p.snap = self.scanner.scan(&closing);
+        let rows = p.snap.rows(&p.open);
+        match p.sel_key.as_ref().and_then(|k| rows.iter().position(|r| &r.node.key == k)) {
             Some(i) => p.sel = i,
             None => {
-                p.sel = rows.iter().position(|a| a.closable).unwrap_or(0);
+                p.sel = p.sel.min(rows.len().saturating_sub(1));
+                p.sel_key = rows.get(p.sel).map(|r| r.node.key.clone());
                 p.armed = false;
             }
         }
+        p.scroll = keep_in_view(p.sel, p.scroll, rows.len());
     }
 
-    /// First Enter (or click) arms the selected app, the second closes it.
+    /// First Enter arms the selected row, the second closes it. A locked row
+    /// says why instead.
     fn choose(&mut self) {
         let Some(p) = self.popup.as_mut() else { return };
-        let Some(a) = p.snap.rows.get_mut(p.sel).filter(|a| a.closable) else { return };
-        if !p.armed {
-            p.armed = true;
-        } else {
-            procs::terminate(&a.pids);
-            self.closing.push(Closing { key: a.key.clone(), name: a.name.clone(), pids: a.pids.clone(), since: Instant::now() });
-            // Shown locked until the next scan drops it.
-            a.closable = false;
-            p.sel = p.snap.rows.iter().position(|a| a.closable).unwrap_or(0);
-            p.armed = false;
+        let rows = p.snap.rows(&p.open);
+        let Some(n) = rows.get(p.sel).map(|r| r.node) else { return };
+        match &n.close {
+            None => p.note = Some(n.why),
+            Some(_) if !p.armed => p.armed = true,
+            Some(acts) => {
+                procs::terminate(acts);
+                self.closing.push(Closing { key: n.key.clone(), name: n.name.clone(), acts: acts.clone(), pids: n.pids.clone(), since: Instant::now() });
+                p.armed = false;
+            }
         }
-        self.draw_popup();
+        if p.armed || p.note.is_some() {
+            self.draw_popup();
+        } else {
+            self.refresh_apps();
+            self.draw_popup();
+        }
     }
 
     fn select(&mut self, i: usize) {
-        if let Some(p) = self.popup.as_mut() {
-            if p.snap.rows.get(i).is_some_and(|a| a.closable) && i != p.sel {
-                p.sel = i;
-                p.armed = false;
-                self.draw_popup();
-            }
+        let Some(p) = self.popup.as_mut() else { return };
+        let rows = p.snap.rows(&p.open);
+        let i = i.min(rows.len().saturating_sub(1));
+        if i != p.sel {
+            p.sel = i;
+            p.sel_key = rows.get(i).map(|r| r.node.key.clone());
+            p.armed = false;
+            p.note = None;
         }
+        p.scroll = keep_in_view(p.sel, p.scroll, rows.len());
+        self.draw_popup();
     }
 
-    /// Moves the selection to the next closable row up (`-1`) or down (`1`).
-    fn step(&mut self, dir: isize) {
-        let Some(p) = self.popup.as_ref() else { return };
-        let rows = &p.snap.rows;
-        let mut i = p.sel as isize + dir;
-        while i >= 0 && (i as usize) < rows.len() {
-            if rows[i as usize].closable {
-                self.select(i as usize);
-                return;
+    fn step(&mut self, by: isize) {
+        let Some(sel) = self.popup.as_ref().map(|p| p.sel) else { return };
+        self.select(sel.saturating_add_signed(by));
+    }
+
+    /// Right: open the selected group, or go into it when it is open.
+    /// Left: fold it, or go to the group it is in.
+    fn open_fold(&mut self, open: bool) {
+        let Some(p) = self.popup.as_mut() else { return };
+        let rows = p.snap.rows(&p.open);
+        let Some(r) = rows.get(p.sel) else { return };
+        let (key, depth, has_children, is_open) = (r.node.key.clone(), r.depth, !r.node.children.is_empty(), r.open);
+        let parent = rows[..p.sel].iter().rposition(|q| q.depth + 1 == depth);
+        drop(rows);
+        match (open, has_children, is_open) {
+            (true, true, false) => {
+                p.open.insert(key);
             }
-            i += dir;
+            (true, true, true) => return self.step(1),
+            (false, true, true) => {
+                p.open.remove(&key);
+            }
+            (false, _, _) => {
+                if let Some(i) = parent {
+                    return self.select(i);
+                }
+            }
+            _ => {}
+        }
+        p.armed = false;
+        p.note = None;
+        self.draw_popup();
+    }
+
+    /// A click selects a row; a click on the selected row opens or folds it.
+    fn click(&mut self) {
+        let Some(i) = self.hovered else { return };
+        let Some(p) = self.popup.as_ref() else { return };
+        let i = p.scroll + i;
+        if i == p.sel {
+            let is_open = p.snap.rows(&p.open).get(i).is_some_and(|r| r.open);
+            self.open_fold(!is_open);
+        } else {
+            self.select(i);
         }
     }
 
@@ -427,11 +513,8 @@ impl App {
         if !self.pointer_in_popup {
             return;
         }
-        let rows = self.popup.as_ref().map_or(0, |p| p.snap.rows.len());
-        self.hovered = draw::popup_row_at(y, rows);
-        if let Some(i) = self.hovered {
-            self.select(i);
-        }
+        let in_view = self.popup.as_ref().map_or(0, |p| p.snap.rows(&p.open).len().saturating_sub(p.scroll).min(POPUP_ROWS));
+        self.hovered = draw::popup_row_at(y, in_view);
     }
 
     /// Makes the row again so it is stacked under a bar that was just made.
@@ -473,7 +556,12 @@ impl App {
             Some(c) => format!("Closing {}\u{2026}", c.name),
             None => String::new(),
         };
-        let view = PopupView { reason: &p.reason, snap: &p.snap, sel: p.sel, armed: p.armed, status: &status };
+        let status = match (status.is_empty(), p.note) {
+            (true, Some(why)) => format!("Locked: {why}"),
+            _ => status,
+        };
+        let rows = p.snap.rows(&p.open);
+        let view = PopupView { reason: &p.reason, rows: &rows, ram: p.snap.ram, cpu: p.snap.cpu, sel: p.sel, scroll: p.scroll, armed: p.armed, status: &status };
         let mut cv = Canvas { buf: data, w, h };
         draw::render_popup(&mut cv, &mut self.painter, &self.theme, &view, s);
 
@@ -580,11 +668,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         if app.popup.is_none() {
             return;
         }
+        let page = POPUP_ROWS as isize - 1;
         match key {
             KEY_ESC => app.dismiss(),
             KEY_ENTER | KEY_KPENTER => app.choose(),
             KEY_UP => app.step(-1),
             KEY_DOWN => app.step(1),
+            KEY_PAGEUP => app.step(-page),
+            KEY_PAGEDOWN => app.step(page),
+            KEY_HOME => app.select(0),
+            KEY_END => app.select(usize::MAX),
+            KEY_RIGHT => app.open_fold(true),
+            KEY_LEFT => app.open_fold(false),
             _ => {}
         }
     }
@@ -602,10 +697,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 app.hovered = None;
             }
             wl_pointer::Event::Motion { surface_y, .. } => app.hover(surface_y),
+            wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } if app.pointer_in_popup => {
+                app.step(if value > 0.0 { 3 } else { -3 });
+            }
             wl_pointer::Event::Button { button: BTN_LEFT, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
-                // Only a click on the selected row: a locked row is never selected.
-                if app.pointer_in_popup && app.hovered.is_some() && app.hovered == app.popup.as_ref().map(|p| p.sel) {
-                    app.choose();
+                if app.pointer_in_popup {
+                    app.click();
                 }
             }
             _ => {}
@@ -654,17 +751,31 @@ fn main() {
         println!("kmsg records read: {}", c.kmsg_records);
         return;
     }
-    // `sysbar --apps`: what the popup shows right now ("x" marks what it offers to close).
+    // `sysbar --apps`: the popup's tree, all open ("x" marks what may be closed).
     if std::env::args().any(|a| a == "--apps") {
         let mut s = procs::Scanner::new();
-        s.scan(POPUP_ROWS, &[]);
+        s.scan(&[]);
         std::thread::sleep(Duration::from_secs(1));
-        let snap = s.scan(POPUP_ROWS, &[]);
-        for a in &snap.rows {
-            let mark = if a.closable { "x" } else { " " };
-            println!("{mark} {:<28} x{:<4} {:>6}M {:>5.1}% gpu={} {}", a.name, a.count, a.ram >> 20, a.cpu.unwrap_or(0.0), a.gpu, a.key);
+        let snap = s.scan(&[]);
+        fn all(nodes: &[procs::Node], open: &mut HashSet<String>) {
+            for n in nodes {
+                open.insert(n.key.clone());
+                all(&n.children, open);
+            }
         }
-        println!("  {:<28} {:<5} {:>6}M {:>5.1}%", "total (as the bar)", "", snap.ram >> 20, snap.cpu.unwrap_or(0.0));
+        let mut open = HashSet::new();
+        if std::env::args().any(|a| a == "--all") {
+            all(&snap.roots, &mut open);
+        } else {
+            open.extend(snap.roots.iter().map(|n| n.key.clone()));
+        }
+        for r in snap.rows(&open) {
+            let n = r.node;
+            let mark = if n.close.is_some() { "x" } else { " " };
+            let name = format!("{}{}", "  ".repeat(r.depth), n.name);
+            println!("{mark} {name:<40} {:>4}p {:>6}M {:>5.1}%{}{}", n.procs, n.ram >> 20, n.cpu.unwrap_or(0.0), if n.root { " root" } else { "" }, if n.agents > 0 { format!(" agents={}", n.agents) } else { String::new() });
+        }
+        println!("  {:<40} {:>5} {:>6}M {:>5.1}%", "total (as the bar)", "", snap.ram >> 20, snap.cpu.unwrap_or(0.0));
         return;
     }
 
@@ -693,7 +804,7 @@ fn main() {
     let layer = create_row(&compositor, &layer_shell, &qh);
 
     // Room for the row and the popup, so an incident needs no new memory to draw.
-    let pool = SlotPool::new(6 * 1024 * 1024, &shm).expect("sysbar: shm pool");
+    let pool = SlotPool::new(8 * 1024 * 1024, &shm).expect("sysbar: shm pool");
     let font = load_font();
     // `say` is started and forgotten; let the kernel reap it.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };

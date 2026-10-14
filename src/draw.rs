@@ -5,7 +5,7 @@ use std::fs;
 
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
 
-use crate::procs::Snapshot;
+use crate::procs::Row;
 use crate::stats::{Level, Metric, Scale};
 
 /// Samples kept per chart (2 s apart: two minutes).
@@ -274,15 +274,16 @@ pub fn render(cv: &mut Canvas, p: &mut Painter, theme: &Theme, metrics: &[Metric
 }
 
 /// Popup size in logical pixels.
-pub const POPUP_W: u32 = 620;
-pub const POPUP_ROWS: usize = 10;
+pub const POPUP_W: u32 = 760;
+/// Rows in view; more scroll.
+pub const POPUP_ROWS: usize = 20;
 const POPUP_HEAD: i32 = 40;
-const POPUP_ROW: i32 = 26;
+const POPUP_ROW: i32 = 24;
 const POPUP_FOOT: i32 = 34;
 /// Rows, then the total line, then the keys.
 pub const POPUP_H: u32 = (POPUP_HEAD + POPUP_ROW * (POPUP_ROWS as i32 + 1) + POPUP_FOOT) as u32;
 
-/// Which popup row, if any, lies under a logical y position.
+/// Which row in view, if any, lies under a logical y position.
 pub fn popup_row_at(y: f64, rows: usize) -> Option<usize> {
     let r = ((y as i32 - POPUP_HEAD) as f64 / POPUP_ROW as f64).floor();
     (y as i32 >= POPUP_HEAD && r >= 0.0 && (r as usize) < rows).then_some(r as usize)
@@ -295,17 +296,30 @@ fn gib(bytes: u64) -> String {
 
 pub struct PopupView<'a> {
     pub reason: &'a str,
-    pub snap: &'a Snapshot,
+    pub rows: &'a [Row<'a>],
+    /// Totals, read like the bar.
+    pub ram: u64,
+    pub cpu: Option<f32>,
     pub sel: usize,
-    /// The selected app waits for a second Enter or click.
+    pub scroll: usize,
+    /// The selected row waits for a second Enter.
     pub armed: bool,
     pub status: &'a str,
 }
 
-/// The incident popup: why it opened, where RAM and CPU go, and the keys.
-/// Closable apps and Claude sessions are bright; locked rows (services,
-/// desktop, kernel) are dim and cannot be selected. A Claude session warns on
-/// the first Enter that closing it stops that agent. The total line reads like the bar.
+/// What the second Enter will do to the selected row.
+fn close_hint(n: &crate::procs::Node) -> String {
+    match (n.agents, n.root) {
+        (1, _) => "Enter again: ends this Claude session".into(),
+        (a, _) if a > 1 => format!("Enter again: ends {a} Claude sessions"),
+        (_, true) => "Enter again: closes it as root".into(),
+        _ if n.procs > 1 => format!("Enter again: closes all {}", n.procs),
+        _ => "Enter again to close".into(),
+    }
+}
+
+/// The process list: everything running as a tree, heaviest first. Rows that
+/// may be closed are bright, locked ones dim; the total line reads like the bar.
 pub fn render_popup(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &PopupView, scale: i32) {
     let s = scale;
     cv.fill(0, 0, cv.w, cv.h, theme.alert);
@@ -317,60 +331,74 @@ pub fn render_popup(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &PopupVi
     let head = mid(0, POPUP_HEAD * s, p);
     p.text(cv, pad, head, v.reason, theme.alert);
 
-    let rows = &v.snap.rows;
-    let right = cv.w - pad;
+    let right = cv.w - pad - 6 * s;
     let (col_gpu, col_cpu) = (right - p.width("GPU"), right - 70 * s);
     let col_ram = col_cpu - 90 * s;
+    let (wr, wc) = (p.width("RAM"), p.width("CPU"));
+    p.text(cv, col_cpu - 20 * s - wr, head, "RAM", theme.label);
+    p.text(cv, col_gpu - 20 * s - wc, head, "CPU", theme.label);
     let figures = |cv: &mut Canvas, p: &mut Painter, base: i32, ram: u64, cpu: Option<f32>, color: u32| {
         let ram = gib(ram);
         let x = col_cpu - 20 * s - p.width(&ram);
         p.text(cv, x, base, &ram, color);
-        let cpu = cpu.map_or("\u{2026}".to_string(), |c| format!("{c:.0}%"));
-        let x = col_gpu - 20 * s - p.width(&cpu);
-        p.text(cv, x, base, &cpu, color);
+        if let Some(c) = cpu {
+            let cpu = format!("{c:.0}%");
+            let x = col_gpu - 20 * s - p.width(&cpu);
+            p.text(cv, x, base, &cpu, color);
+        }
     };
-    let any_closable = rows.iter().any(|a| a.closable);
-    for (i, a) in rows.iter().enumerate().take(POPUP_ROWS) {
-        let top = (POPUP_HEAD + POPUP_ROW * i as i32) * s;
-        let selected = a.closable && i == v.sel;
+    for (i, r) in v.rows.iter().enumerate().skip(v.scroll).take(POPUP_ROWS) {
+        let n = r.node;
+        let top = (POPUP_HEAD + POPUP_ROW * (i - v.scroll) as i32) * s;
+        let selected = i == v.sel;
         if selected {
-            cv.fill_alpha(4 * s, top, cv.w - 8 * s, POPUP_ROW * s, if v.armed { theme.alert } else { theme.sep }, if v.armed { 90 } else { 255 });
+            cv.fill_alpha(4 * s, top, cv.w - 14 * s, POPUP_ROW * s, if v.armed { theme.alert } else { theme.sep }, if v.armed { 90 } else { 255 });
         }
         let base = mid(top, POPUP_ROW * s, p);
-        let fg = if a.closable { theme.fg } else { theme.label };
-        let name = if a.count > 1 && a.closable { format!("{}  ({} processes)", a.name, a.count) } else { a.name.clone() };
-        let x = p.text(cv, pad, base, if selected { "\u{25b8} " } else { "  " }, theme.alert);
-        p.text(cv, x, base, &name, fg);
+        let fg = if n.close.is_some() { theme.fg } else { theme.label };
+        let x = pad + 18 * s * r.depth as i32;
+        let marker = match (n.children.is_empty(), r.open) {
+            (true, _) => "  ",
+            (false, true) => "\u{25be} ",
+            (false, false) => "\u{25b8} ",
+        };
+        let x = p.text(cv, x, base, marker, if selected { theme.alert } else { theme.label });
+        let x = p.text(cv, x, base, &n.name, fg);
+        if !n.children.is_empty() && n.procs > 1 {
+            p.text(cv, x + 8 * s, base, &format!("{}p", n.procs), theme.label);
+        }
         if selected && v.armed {
-            let hint = if a.agent { "Enter again: stops this agent's work" } else { "Enter again to close" };
-            let hx = col_ram - p.width(hint) - 20 * s;
-            p.text(cv, hx, base, hint, theme.alert);
+            let hint = close_hint(n);
+            let hx = col_ram - p.width(&hint) - 10 * s;
+            let hw = p.width(&hint);
+            cv.fill(hx - 6 * s, top + 2 * s, hw + 12 * s, (POPUP_ROW - 4) * s, theme.bg);
+            p.text(cv, hx, base, &hint, theme.alert);
         }
-        if a.key == "zram" {
-            // Compression time is counted under the kernel row.
-            let ram = gib(a.ram);
-            let x = col_cpu - 20 * s - p.width(&ram);
-            p.text(cv, x, base, &ram, fg);
-        } else {
-            figures(cv, p, base, a.ram, a.cpu, fg);
-        }
-        if a.gpu {
+        figures(cv, p, base, n.ram, n.cpu, fg);
+        if n.gpu {
             p.text(cv, col_gpu, base, "GPU", theme.warn);
         }
     }
 
-    let total_top = (POPUP_HEAD + POPUP_ROW * POPUP_ROWS as i32) * s;
+    // Scroll bar, when not everything fits.
+    let (list_top, list_h) = (POPUP_HEAD * s, POPUP_ROW * POPUP_ROWS as i32 * s);
+    if v.rows.len() > POPUP_ROWS {
+        let total = v.rows.len() as i32;
+        let bar_h = (list_h * POPUP_ROWS as i32 / total).max(8 * s);
+        let bar_y = list_top + (list_h - bar_h) * v.scroll as i32 / (total - POPUP_ROWS as i32).max(1);
+        cv.fill(cv.w - 8 * s, list_top, 3 * s, list_h, theme.sep);
+        cv.fill(cv.w - 8 * s, bar_y, 3 * s, bar_h, theme.label);
+    }
+
+    let total_top = list_top + list_h;
     cv.fill(pad, total_top, cv.w - 2 * pad, s, theme.sep);
     let base = mid(total_top, POPUP_ROW * s, p);
     p.text(cv, pad, base, "  total, as the bar shows it", theme.fg);
-    figures(cv, p, base, v.snap.ram, v.snap.cpu, theme.fg);
+    figures(cv, p, base, v.ram, v.cpu, theme.fg);
 
     let foot_top = total_top + POPUP_ROW * s;
     let foot = mid(foot_top, POPUP_FOOT * s, p);
-    let keys = if any_closable {
-        "\u{2191}\u{2193} choose   Enter close   Esc not now   dim: kept"
-    } else {
-        "Nothing here can be closed safely.   Esc not now"
-    };
-    p.text(cv, pad, foot, if v.status.is_empty() { keys } else { v.status }, theme.label);
+    let keys = "\u{2191}\u{2193} move   \u{2192} open   \u{2190} fold   Enter close   Esc   dim: locked";
+    let (text, color) = if v.status.is_empty() { (keys, theme.label) } else { (v.status, theme.warn) };
+    p.text(cv, pad, foot, text, color);
 }

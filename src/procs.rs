@@ -4,14 +4,17 @@
 //! A closable app is one systemd scope under app.slice: what the desktop
 //! launched (a browser, a terminal window). A scope holding a protected process
 //! (the desktop itself, or a Claude session) is split by session id, and only
-//! the parts without one are offered: closing a tmux pane must never take
-//! Claude with it.
+//! the parts without one are offered as apps: closing a tmux pane must never
+//! take Claude with it by accident.
 //!
-//! Everything else is shown too, locked, so the rows add up to the bar: each
-//! Claude session with what it started, each service, the desktop, and what no
-//! process owns (kernel, page tables, zram, shared memory). Memory is counted
-//! the way the RAM tile counts "used": private RAM (RssAnon), not RSS, which
-//! counts shared libraries and cached files again in every process.
+//! Each Claude session, with everything it started, is its own row. It may be
+//! closed too, but the popup warns first that the agent's work stops.
+//!
+//! Everything else is shown locked, so the rows add up to the bar: each
+//! service, the desktop, and what no process owns (kernel, page tables, zram,
+//! shared memory). Memory is counted the way the RAM tile counts "used":
+//! private RAM (RssAnon), not RSS, which counts shared libraries and cached
+//! files again in every process.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -59,6 +62,8 @@ pub struct App {
     pub gpu: bool,
     /// Offered for closing. Locked rows are shown only so the numbers add up.
     pub closable: bool,
+    /// A Claude session: closing it stops that agent, so the popup warns first.
+    pub agent: bool,
     /// Empty for locked rows, so they can never be signalled.
     pub pids: Vec<Pid>,
 }
@@ -274,19 +279,25 @@ impl Scanner {
                 ram: members.iter().map(|p| p.ram).sum(),
                 cpu: cpu_of(&members),
                 gpu: false,
+                agent: false,
                 closable: !skip.contains(&key),
                 pids: members.iter().map(|p| p.id).collect(),
                 key,
             })
-            .chain(locked.into_iter().map(|(key, (name, members))| App {
-                key,
-                name,
-                count: members.len(),
-                ram: members.iter().map(|p| p.ram).sum(),
-                cpu: cpu_of(&members),
-                gpu: false,
-                closable: false,
-                pids: Vec::new(),
+            .chain(locked.into_iter().map(|(key, (name, members))| {
+                // A Claude session may be closed, with a warning; the rest stays locked.
+                let agent = key.starts_with("claude#");
+                App {
+                    count: members.len(),
+                    ram: members.iter().map(|p| p.ram).sum(),
+                    cpu: cpu_of(&members),
+                    gpu: false,
+                    agent,
+                    closable: agent && !skip.contains(&key),
+                    pids: if agent { members.iter().map(|p| p.id).collect() } else { Vec::new() },
+                    key,
+                    name,
+                }
             }))
             .collect();
         groups.sort_by(|a, b| b.ram.cmp(&a.ram));
@@ -315,6 +326,7 @@ impl Scanner {
                 ram: rest.iter().map(|a| a.ram).sum(),
                 cpu,
                 gpu: false,
+                agent: false,
                 closable: false,
                 pids: Vec::new(),
             });
@@ -328,6 +340,7 @@ impl Scanner {
                 ram: zram,
                 cpu: None,
                 gpu: false,
+                agent: false,
                 closable: false,
                 pids: Vec::new(),
             });
@@ -341,6 +354,7 @@ impl Scanner {
             ram: total_ram.saturating_sub(listed_ram),
             cpu: total_cpu.zip(listed_cpu).map(|(t, l)| (t - l).max(0.0)),
             gpu: false,
+            agent: false,
             closable: false,
             pids: Vec::new(),
         });

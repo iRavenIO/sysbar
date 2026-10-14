@@ -303,8 +303,9 @@ pub struct PopupView<'a> {
 }
 
 /// The incident popup: why it opened, where RAM and CPU go, and the keys.
-/// Closable apps are bright; locked rows (Claude, services, desktop, kernel)
-/// are dim and cannot be selected. The total line reads like the bar.
+/// Closable apps and Claude sessions are bright; locked rows (services,
+/// desktop, kernel) are dim and cannot be selected. A Claude session warns on
+/// the first Enter that closing it stops that agent. The total line reads like the bar.
 pub fn render_popup(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &PopupView, scale: i32) {
     let s = scale;
     cv.fill(0, 0, cv.w, cv.h, theme.alert);
@@ -341,7 +342,7 @@ pub fn render_popup(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &PopupVi
         let x = p.text(cv, pad, base, if selected { "\u{25b8} " } else { "  " }, theme.alert);
         p.text(cv, x, base, &name, fg);
         if selected && v.armed {
-            let hint = "Enter again to close";
+            let hint = if a.agent { "Enter again: stops this agent's work" } else { "Enter again to close" };
             let hx = col_ram - p.width(hint) - 20 * s;
             p.text(cv, hx, base, hint, theme.alert);
         }

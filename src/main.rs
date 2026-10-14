@@ -5,7 +5,7 @@
 //! GPU tile red and is said aloud once through `say` (susu).
 //!
 //! In an incident (a GPU error, or RAM, swap or memory pressure turning red) a
-//! popup drops down with the heaviest apps and offers to close one. It must
+//! popup drops down with where RAM and CPU go and offers to close an app. It must
 //! work while the system is struggling, so it lives in this already running
 //! process: nothing is started, nothing is waited on, all drawing is software,
 //! the process memory is locked, and systemd's watchdog restarts a stuck loop.
@@ -65,7 +65,7 @@ const HEIGHT: u32 = 22;
 /// The Omarchy bar's layer namespace; the row must be made after it.
 const BAR_NAMESPACE: &str = "omarchy-bar";
 /// The popup's title when it is opened by hand.
-const SHOW_REASON: &str = "The heaviest apps right now";
+const SHOW_REASON: &str = "Where RAM and CPU go right now";
 
 /// What the side threads tell the event loop.
 enum Note {
@@ -96,7 +96,8 @@ struct Popup {
     configured: bool,
     buffer: Option<Buffer>,
     reason: String,
-    apps: Vec<procs::App>,
+    snap: procs::Snapshot,
+    /// The selected row; always a closable one while any is listed.
     sel: usize,
     armed: bool,
     /// Opened by hand: closing it starts no snooze.
@@ -341,7 +342,7 @@ impl App {
         layer.wl_surface().set_buffer_scale(self.scale.max(1));
         layer.commit();
         self.scanner.reset();
-        self.popup = Some(Popup { layer, configured: false, buffer: None, reason, apps: Vec::new(), sel: 0, armed: false, manual: false });
+        self.popup = Some(Popup { layer, configured: false, buffer: None, reason, snap: procs::Snapshot { rows: Vec::new(), ram: 0, cpu: None }, sel: 0, armed: false, manual: false });
         self.refresh_apps();
     }
 
@@ -368,31 +369,31 @@ impl App {
 
     fn refresh_apps(&mut self) {
         let Some(p) = self.popup.as_mut() else { return };
-        let selected = p.apps.get(p.sel).map(|a| a.key.clone());
-        let mut apps = self.scanner.scan(POPUP_ROWS + self.closing.len());
-        apps.retain(|a| !self.closing.iter().any(|c| c.key == a.key));
-        apps.truncate(POPUP_ROWS);
-        match selected.and_then(|k| apps.iter().position(|a| a.key == k)) {
+        let selected = p.snap.rows.get(p.sel).filter(|a| a.closable).map(|a| a.key.clone());
+        let closing: Vec<String> = self.closing.iter().map(|c| c.key.clone()).collect();
+        p.snap = self.scanner.scan(POPUP_ROWS, &closing);
+        let rows = &p.snap.rows;
+        match selected.and_then(|k| rows.iter().position(|a| a.key == k)) {
             Some(i) => p.sel = i,
             None => {
-                p.sel = p.sel.min(apps.len().saturating_sub(1));
+                p.sel = rows.iter().position(|a| a.closable).unwrap_or(0);
                 p.armed = false;
             }
         }
-        p.apps = apps;
     }
 
     /// First Enter (or click) arms the selected app, the second closes it.
     fn choose(&mut self) {
         let Some(p) = self.popup.as_mut() else { return };
-        let Some(a) = p.apps.get(p.sel) else { return };
+        let Some(a) = p.snap.rows.get_mut(p.sel).filter(|a| a.closable) else { return };
         if !p.armed {
             p.armed = true;
         } else {
             procs::terminate(&a.pids);
             self.closing.push(Closing { key: a.key.clone(), name: a.name.clone(), pids: a.pids.clone(), since: Instant::now() });
-            p.apps.remove(p.sel);
-            p.sel = p.sel.min(p.apps.len().saturating_sub(1));
+            // Shown locked until the next scan drops it.
+            a.closable = false;
+            p.sel = p.snap.rows.iter().position(|a| a.closable).unwrap_or(0);
             p.armed = false;
         }
         self.draw_popup();
@@ -400,7 +401,7 @@ impl App {
 
     fn select(&mut self, i: usize) {
         if let Some(p) = self.popup.as_mut() {
-            if i < p.apps.len() && i != p.sel {
+            if p.snap.rows.get(i).is_some_and(|a| a.closable) && i != p.sel {
                 p.sel = i;
                 p.armed = false;
                 self.draw_popup();
@@ -408,11 +409,25 @@ impl App {
         }
     }
 
+    /// Moves the selection to the next closable row up (`-1`) or down (`1`).
+    fn step(&mut self, dir: isize) {
+        let Some(p) = self.popup.as_ref() else { return };
+        let rows = &p.snap.rows;
+        let mut i = p.sel as isize + dir;
+        while i >= 0 && (i as usize) < rows.len() {
+            if rows[i as usize].closable {
+                self.select(i as usize);
+                return;
+            }
+            i += dir;
+        }
+    }
+
     fn hover(&mut self, y: f64) {
         if !self.pointer_in_popup {
             return;
         }
-        let rows = self.popup.as_ref().map_or(0, |p| p.apps.len());
+        let rows = self.popup.as_ref().map_or(0, |p| p.snap.rows.len());
         self.hovered = draw::popup_row_at(y, rows);
         if let Some(i) = self.hovered {
             self.select(i);
@@ -458,7 +473,7 @@ impl App {
             Some(c) => format!("Closing {}\u{2026}", c.name),
             None => String::new(),
         };
-        let view = PopupView { reason: &p.reason, apps: &p.apps, sel: p.sel, armed: p.armed, status: &status };
+        let view = PopupView { reason: &p.reason, snap: &p.snap, sel: p.sel, armed: p.armed, status: &status };
         let mut cv = Canvas { buf: data, w, h };
         draw::render_popup(&mut cv, &mut self.painter, &self.theme, &view, s);
 
@@ -562,12 +577,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         // Keys reach us only while the popup has keyboard focus. The keymap fd
         // in the Keymap event is closed when the event is dropped.
         let wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } = event else { return };
-        let Some(sel) = app.popup.as_ref().map(|p| p.sel) else { return };
+        if app.popup.is_none() {
+            return;
+        }
         match key {
             KEY_ESC => app.dismiss(),
             KEY_ENTER | KEY_KPENTER => app.choose(),
-            KEY_UP => app.select(sel.saturating_sub(1)),
-            KEY_DOWN => app.select(sel + 1),
+            KEY_UP => app.step(-1),
+            KEY_DOWN => app.step(1),
             _ => {}
         }
     }
@@ -586,7 +603,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             }
             wl_pointer::Event::Motion { surface_y, .. } => app.hover(surface_y),
             wl_pointer::Event::Button { button: BTN_LEFT, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
-                if app.pointer_in_popup && app.hovered.is_some() {
+                // Only a click on the selected row: a locked row is never selected.
+                if app.pointer_in_popup && app.hovered.is_some() && app.hovered == app.popup.as_ref().map(|p| p.sel) {
                     app.choose();
                 }
             }
@@ -636,14 +654,17 @@ fn main() {
         println!("kmsg records read: {}", c.kmsg_records);
         return;
     }
-    // `sysbar --apps`: what the popup would offer right now.
+    // `sysbar --apps`: what the popup shows right now ("x" marks what it offers to close).
     if std::env::args().any(|a| a == "--apps") {
         let mut s = procs::Scanner::new();
-        s.scan(POPUP_ROWS);
+        s.scan(POPUP_ROWS, &[]);
         std::thread::sleep(Duration::from_secs(1));
-        for a in s.scan(POPUP_ROWS) {
-            println!("{:<16} x{:<3} {:>6}M {:>5.1}% gpu={} {}", a.name, a.count, a.rss >> 20, a.cpu.unwrap_or(0.0), a.gpu, a.key);
+        let snap = s.scan(POPUP_ROWS, &[]);
+        for a in &snap.rows {
+            let mark = if a.closable { "x" } else { " " };
+            println!("{mark} {:<28} x{:<4} {:>6}M {:>5.1}% gpu={} {}", a.name, a.count, a.ram >> 20, a.cpu.unwrap_or(0.0), a.gpu, a.key);
         }
+        println!("  {:<28} {:<5} {:>6}M {:>5.1}%", "total (as the bar)", "", snap.ram >> 20, snap.cpu.unwrap_or(0.0));
         return;
     }
 
@@ -672,7 +693,7 @@ fn main() {
     let layer = create_row(&compositor, &layer_shell, &qh);
 
     // Room for the row and the popup, so an incident needs no new memory to draw.
-    let pool = SlotPool::new(4 * 1024 * 1024, &shm).expect("sysbar: shm pool");
+    let pool = SlotPool::new(6 * 1024 * 1024, &shm).expect("sysbar: shm pool");
     let font = load_font();
     // `say` is started and forgotten; let the kernel reap it.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };

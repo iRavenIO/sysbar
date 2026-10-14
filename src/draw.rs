@@ -5,7 +5,7 @@ use std::fs;
 
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
 
-use crate::procs::App;
+use crate::procs::Snapshot;
 use crate::stats::{Level, Metric, Scale};
 
 /// Samples kept per chart (2 s apart: two minutes).
@@ -275,11 +275,12 @@ pub fn render(cv: &mut Canvas, p: &mut Painter, theme: &Theme, metrics: &[Metric
 
 /// Popup size in logical pixels.
 pub const POPUP_W: u32 = 620;
-pub const POPUP_ROWS: usize = 6;
+pub const POPUP_ROWS: usize = 10;
 const POPUP_HEAD: i32 = 40;
-const POPUP_ROW: i32 = 28;
+const POPUP_ROW: i32 = 26;
 const POPUP_FOOT: i32 = 34;
-pub const POPUP_H: u32 = (POPUP_HEAD + POPUP_ROW * POPUP_ROWS as i32 + POPUP_FOOT) as u32;
+/// Rows, then the total line, then the keys.
+pub const POPUP_H: u32 = (POPUP_HEAD + POPUP_ROW * (POPUP_ROWS as i32 + 1) + POPUP_FOOT) as u32;
 
 /// Which popup row, if any, lies under a logical y position.
 pub fn popup_row_at(y: f64, rows: usize) -> Option<usize> {
@@ -294,14 +295,16 @@ fn gib(bytes: u64) -> String {
 
 pub struct PopupView<'a> {
     pub reason: &'a str,
-    pub apps: &'a [App],
+    pub snap: &'a Snapshot,
     pub sel: usize,
     /// The selected app waits for a second Enter or click.
     pub armed: bool,
     pub status: &'a str,
 }
 
-/// The incident popup: why it opened, the heaviest apps, and the keys.
+/// The incident popup: why it opened, where RAM and CPU go, and the keys.
+/// Closable apps are bright; locked rows (Claude, services, desktop, kernel)
+/// are dim and cannot be selected. The total line reads like the bar.
 pub fn render_popup(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &PopupView, scale: i32) {
     let s = scale;
     cv.fill(0, 0, cv.w, cv.h, theme.alert);
@@ -313,21 +316,28 @@ pub fn render_popup(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &PopupVi
     let head = mid(0, POPUP_HEAD * s, p);
     p.text(cv, pad, head, v.reason, theme.alert);
 
-    if v.apps.is_empty() {
-        p.text(cv, pad, mid(POPUP_HEAD * s, POPUP_ROW * s, p), "Nothing here can be closed safely.", theme.label);
-    }
+    let rows = &v.snap.rows;
     let right = cv.w - pad;
     let (col_gpu, col_cpu) = (right - p.width("GPU"), right - 70 * s);
     let col_ram = col_cpu - 90 * s;
-    for (i, a) in v.apps.iter().enumerate().take(POPUP_ROWS) {
+    let figures = |cv: &mut Canvas, p: &mut Painter, base: i32, ram: u64, cpu: Option<f32>, color: u32| {
+        let ram = gib(ram);
+        let x = col_cpu - 20 * s - p.width(&ram);
+        p.text(cv, x, base, &ram, color);
+        let cpu = cpu.map_or("\u{2026}".to_string(), |c| format!("{c:.0}%"));
+        let x = col_gpu - 20 * s - p.width(&cpu);
+        p.text(cv, x, base, &cpu, color);
+    };
+    let any_closable = rows.iter().any(|a| a.closable);
+    for (i, a) in rows.iter().enumerate().take(POPUP_ROWS) {
         let top = (POPUP_HEAD + POPUP_ROW * i as i32) * s;
-        let selected = i == v.sel;
+        let selected = a.closable && i == v.sel;
         if selected {
             cv.fill_alpha(4 * s, top, cv.w - 8 * s, POPUP_ROW * s, if v.armed { theme.alert } else { theme.sep }, if v.armed { 90 } else { 255 });
         }
         let base = mid(top, POPUP_ROW * s, p);
-        let fg = if selected { theme.fg } else { theme.label };
-        let name = if a.count > 1 { format!("{}  ({} processes)", a.name, a.count) } else { a.name.clone() };
+        let fg = if a.closable { theme.fg } else { theme.label };
+        let name = if a.count > 1 && a.closable { format!("{}  ({} processes)", a.name, a.count) } else { a.name.clone() };
         let x = p.text(cv, pad, base, if selected { "\u{25b8} " } else { "  " }, theme.alert);
         p.text(cv, x, base, &name, fg);
         if selected && v.armed {
@@ -335,20 +345,31 @@ pub fn render_popup(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &PopupVi
             let hx = col_ram - p.width(hint) - 20 * s;
             p.text(cv, hx, base, hint, theme.alert);
         }
-        let ram = gib(a.rss);
-        let rx = col_cpu - 20 * s - p.width(&ram);
-        p.text(cv, rx, base, &ram, theme.fg);
-        let cpu = a.cpu.map_or("\u{2026}".to_string(), |c| format!("{c:.0}%"));
-        let cx = col_gpu - 20 * s - p.width(&cpu);
-        p.text(cv, cx, base, &cpu, theme.fg);
+        if a.key == "zram" {
+            // Compression time is counted under the kernel row.
+            let ram = gib(a.ram);
+            let x = col_cpu - 20 * s - p.width(&ram);
+            p.text(cv, x, base, &ram, fg);
+        } else {
+            figures(cv, p, base, a.ram, a.cpu, fg);
+        }
         if a.gpu {
             p.text(cv, col_gpu, base, "GPU", theme.warn);
         }
     }
 
-    let foot_top = (POPUP_HEAD + POPUP_ROW * POPUP_ROWS as i32) * s;
-    cv.fill(pad, foot_top, cv.w - 2 * pad, s, theme.sep);
+    let total_top = (POPUP_HEAD + POPUP_ROW * POPUP_ROWS as i32) * s;
+    cv.fill(pad, total_top, cv.w - 2 * pad, s, theme.sep);
+    let base = mid(total_top, POPUP_ROW * s, p);
+    p.text(cv, pad, base, "  total, as the bar shows it", theme.fg);
+    figures(cv, p, base, v.snap.ram, v.snap.cpu, theme.fg);
+
+    let foot_top = total_top + POPUP_ROW * s;
     let foot = mid(foot_top, POPUP_FOOT * s, p);
-    let keys = "\u{2191}\u{2193} choose   Enter close   Esc not now";
+    let keys = if any_closable {
+        "\u{2191}\u{2193} choose   Enter close   Esc not now   dim: kept"
+    } else {
+        "Nothing here can be closed safely.   Esc not now"
+    };
     p.text(cv, pad, foot, if v.status.is_empty() { keys } else { v.status }, theme.label);
 }

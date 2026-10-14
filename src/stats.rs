@@ -82,7 +82,8 @@ fn level(v: f32, warn: f32, alert: f32) -> Level {
     }
 }
 
-fn meminfo() -> Option<(f64, f64, f64, f64)> {
+/// RAM and swap in GiB: total, available, swap total, swap used.
+pub fn meminfo() -> Option<(f64, f64, f64, f64)> {
     let text = fs::read_to_string("/proc/meminfo").ok()?;
     let (mut total, mut avail, mut stotal, mut sfree) = (0.0, 0.0, 0.0, 0.0);
     for line in text.lines() {
@@ -140,6 +141,26 @@ fn net_bytes() -> (u64, u64) {
         }
     }
     (rx, tx)
+}
+
+/// Idle and total jiffies of all CPUs from /proc/stat (iowait counts as idle).
+pub fn cpu_times() -> Option<(u64, u64)> {
+    let text = fs::read_to_string("/proc/stat").ok()?;
+    let nums: Vec<u64> = text.lines().next()?.split_whitespace().skip(1).take(8).filter_map(|v| v.parse().ok()).collect();
+    if nums.len() < 5 {
+        return None;
+    }
+    Some((nums[3] + nums[4], nums.iter().sum()))
+}
+
+/// Busy share of all CPUs between two `cpu_times` readings, as the CPU tile shows it.
+pub fn busy_pct(prev: (u64, u64), now: (u64, u64)) -> f32 {
+    let (pi, pt) = prev;
+    let (i, t) = now;
+    if t <= pt {
+        return 0.0;
+    }
+    (100.0 * (1.0 - i.saturating_sub(pi) as f32 / (t - pt) as f32)).clamp(0.0, 100.0)
 }
 
 /// Bytes per second as a short label: 850, 12K, 1.2M.
@@ -200,27 +221,13 @@ impl Collector {
     }
 
     fn cpu(&mut self) -> f32 {
-        let text = fs::read_to_string("/proc/stat").unwrap_or_default();
-        let nums: Vec<u64> = text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .skip(1)
-            .take(8)
-            .filter_map(|v| v.parse().ok())
-            .collect();
-        if nums.len() < 5 {
-            return 0.0;
-        }
-        let idle = nums[3] + nums[4];
-        let total: u64 = nums.iter().sum();
+        let Some((idle, total)) = cpu_times() else { return 0.0 };
         let pct = match self.prev_cpu {
-            Some((pi, pt)) if total > pt => 100.0 * (1.0 - (idle - pi) as f32 / (total - pt) as f32),
-            _ => 0.0,
+            Some(prev) => busy_pct(prev, (idle, total)),
+            None => 0.0,
         };
         self.prev_cpu = Some((idle, total));
-        pct.clamp(0.0, 100.0)
+        pct
     }
 
     fn net(&mut self) -> (f32, f32) {

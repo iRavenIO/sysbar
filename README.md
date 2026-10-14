@@ -16,10 +16,19 @@ Drawing is done in software into shared memory, never on the GPU. It uses about
 ## Incident popup
 
 When the GPU logs an error, or RAM, swap or memory pressure turns red, a popup
-drops down by itself with the six heaviest apps (RAM, CPU, and whether they use
-the GPU). Choose with the arrows or the mouse; Enter (or a click) twice closes
-the app: it is asked to quit, and ended by force after 3 s. Esc dismisses it
-for 5 minutes.
+drops down by itself and shows where the RAM and CPU of the bar go. Its rows
+add up to the bar: the last line is the total, read the same way as the RAM
+and CPU tiles. RAM per row is private memory (RssAnon), the part that counts as
+"used" on the bar; RSS would count shared libraries and cached files again in
+every process.
+
+Bright rows are apps that may be closed: choose with the arrows or the mouse;
+Enter (or a click) twice closes the app: it is asked to quit, and ended by
+force after 3 s. Esc dismisses it for 5 minutes. Dim rows are kept and cannot
+be chosen: each Claude session with everything it started, services, the
+desktop, "everything else", swap held in RAM by zram, and "kernel & shared
+memory" (whatever no process owns: kernel, page tables, shared memory). The
+three heaviest closable apps are always listed.
 
 An app is one systemd scope the desktop launched; in a terminal it is named
 after what runs inside. Never offered: the desktop itself (Hyprland, the bar,
@@ -31,7 +40,7 @@ It is built not to hang when the system does: it lives in the running sysbar
 another program, keeps its code locked in RAM, and the systemd watchdog
 restarts it if its loop stops for 10 s.
 
-`sysbar --apps` lists what the popup would offer now. To try it safely on
+`sysbar --apps` prints what the popup shows now (`x` marks what it offers to close). To try it safely on
 dummies: `SYSBAR_TEST_ONLY=name SYSBAR_TEST_POPUP="text" sysbar` offers only
 scopes whose name contains `name`.
 

@@ -65,6 +65,7 @@ use wayland_client::{
 
 use draw::{Canvas, FreeView, Painter, PopupView, Theme, HISTORY, POPUP_H, POPUP_ROWS, POPUP_W};
 use stats::{Collector, Metric};
+use xkbcommon::xkb;
 
 /// Row height in logical pixels.
 const HEIGHT: u32 = 22;
@@ -113,6 +114,7 @@ const GRACE: Duration = Duration::from_secs(3);
 
 // Linux input key codes (the compositor sends these raw; no keymap is needed).
 const KEY_ESC: u32 = 1;
+const KEY_BACKSPACE: u32 = 14;
 const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_KPENTER: u32 = 96;
@@ -148,6 +150,14 @@ struct Popup {
     note: Option<String>,
     /// Opened by hand: closing it starts no snooze.
     manual: bool,
+}
+
+/// A job that needs root, waiting for the password.
+struct Asking {
+    key: String,
+    name: String,
+    job: clean::Job,
+    password: String,
 }
 
 struct Closing {
@@ -202,6 +212,10 @@ struct App {
     freeing: Option<(String, String)>,
     /// How the last freeing went.
     free_msg: Option<String>,
+    /// Waiting for the password of a root job.
+    asking: Option<Asking>,
+    /// The keyboard's keymap, for typing the password.
+    xkb_state: Option<xkb::State>,
     exit: bool,
 }
 
@@ -512,6 +526,7 @@ impl App {
 
     /// Tab: from the process list to Free up and back.
     fn switch_view(&mut self) {
+        self.cancel_asking();
         let Some(p) = self.popup.as_mut() else { return };
         p.view = match p.view {
             View::Running => View::Free,
@@ -559,6 +574,10 @@ impl App {
             d.retain(|i| i.key != key);
         }
         self.scanning = true;
+        match &result {
+            Ok(m) => eprintln!("sysbar: freed {name}: {m}"),
+            Err(e) => eprintln!("sysbar: {name} not freed: {e}"),
+        }
         self.free_msg = Some(match result {
             Ok(m) => format!("{name}: {m}"),
             Err(e) => format!("{name}: not freed: {e}"),
@@ -569,7 +588,7 @@ impl App {
 
     /// The Free up rows: memory read now, the disk as last measured.
     fn free_items(&self) -> Vec<clean::Item> {
-        let mut items = clean::memory_items(clean::helper_installed());
+        let mut items = clean::memory_items();
         items.extend(self.disk.iter().flatten().cloned());
         if let Some((key, _)) = &self.freeing {
             for it in items.iter_mut().filter(|i| &i.key == key) {
@@ -580,6 +599,7 @@ impl App {
     }
 
     fn dismiss(&mut self) {
+        self.cancel_asking();
         let manual = self.popup.as_ref().is_some_and(|p| p.manual);
         self.popup = None;
         self.pointer_in_popup = false;
@@ -647,24 +667,64 @@ impl App {
             (Some(_), true, _) => p.note = Some("Wait: one thing is freed at a time".into()),
             (Some(_), false, false) => p.armed = true,
             (Some(job), false, true) => {
-                let job = job.clone();
-                self.freeing = Some((it.key.clone(), it.name.clone()));
+                let (key, name, job) = (it.key.clone(), it.name.clone(), job.clone());
                 p.armed = false;
                 self.free_msg = None;
-                let (a, b) = (self.notes.clone(), self.notes.clone());
-                clean::spawn_free(
-                    job,
-                    move |r| {
-                        let _ = a.send(Note::Freed(r));
-                    },
-                    move |items, done| {
-                        let _ = b.send(Note::Scanned(items, done));
-                    },
-                );
-                self.refresh();
+                if job.needs_root() && !clean::helper_installed() {
+                    // Root, and no password-free helper: ask for the password first.
+                    self.asking = Some(Asking { key, name, job, password: String::new() });
+                } else {
+                    self.start_free(key, name, job, clean::Auth::None);
+                }
             }
         }
         self.draw_popup();
+    }
+
+    /// Frees on a worker; the result arrives as Note::Freed.
+    fn start_free(&mut self, key: String, name: String, job: clean::Job, auth: clean::Auth) {
+        eprintln!("sysbar: freeing {name}");
+        self.freeing = Some((key, name));
+        let (a, b) = (self.notes.clone(), self.notes.clone());
+        clean::spawn_free(
+            job,
+            auth,
+            move |r| {
+                let _ = a.send(Note::Freed(r));
+            },
+            move |items, done| {
+                let _ = b.send(Note::Scanned(items, done));
+            },
+        );
+        self.refresh();
+    }
+
+    /// A key while the password is asked for: Enter runs the job with it,
+    /// Esc gives up, Backspace takes a letter back, anything else is typed.
+    fn password_key(&mut self, key: u32) {
+        let Some(a) = self.asking.as_mut() else { return };
+        match key {
+            KEY_ESC => self.cancel_asking(),
+            KEY_ENTER | KEY_KPENTER if !a.password.is_empty() => {
+                let Some(mut a) = self.asking.take() else { return };
+                let password = std::mem::take(&mut a.password);
+                self.start_free(a.key.clone(), a.name.clone(), a.job.clone(), clean::Auth::Password(password));
+            }
+            KEY_BACKSPACE => {
+                a.password.pop();
+            }
+            _ => {
+                let typed = self.xkb_state.as_ref().map(|st| st.key_get_utf8(xkb::Keycode::new(key + 8))).unwrap_or_default();
+                a.password.extend(typed.chars().filter(|c| !c.is_control()));
+            }
+        }
+        self.draw_popup();
+    }
+
+    fn cancel_asking(&mut self) {
+        if let Some(mut a) = self.asking.take() {
+            clean::wipe(&mut a.password);
+        }
     }
 
     fn select(&mut self, i: usize) {
@@ -723,6 +783,9 @@ impl App {
         if i == p.sel && p.view == View::Running {
             let is_open = p.snap.rows(&p.open).get(i).is_some_and(|r| r.open);
             self.open_fold(!is_open);
+        } else if i == p.sel && self.asking.is_none() {
+            // Free up: a click on the selected row is Enter.
+            self.choose();
         } else {
             self.select(i);
         }
@@ -773,15 +836,16 @@ impl App {
         let Ok((buffer, data)) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
         let mut cv = Canvas { buf: data, w, h };
         if p.view == View::Free {
-            let status = match (&self.freeing, &p.note, &self.free_msg) {
-                (Some((_, name)), _, _) => format!("Freeing {name}\u{2026}"),
-                (None, Some(note), _) => note.clone(),
-                (None, None, Some(msg)) => msg.clone(),
+            let status = match (&self.asking, &self.freeing, &p.note, &self.free_msg) {
+                (Some(a), _, _, _) => format!("{} needs root. Password: {}_   Enter runs it, Esc cancels", a.name, "\u{2022}".repeat(a.password.chars().count())),
+                (None, Some((_, name)), _, _) => format!("Freeing {name}\u{2026}"),
+                (None, None, Some(note), _) => note.clone(),
+                (None, None, None, Some(msg)) => msg.clone(),
                 _ => String::new(),
             };
             let ram_free = stats::meminfo().map_or(0, |(_, avail, _, _)| (avail * (1u64 << 30) as f64) as u64);
             let disk_free = stats::disk("/").map_or(0, |(_, free)| free as u64);
-            let view = FreeView { items: &p.items, sel: p.sel, scroll: p.scroll, armed: p.armed, measured: self.disk.is_some() && !self.scanning, ram_free, disk_free, status: &status };
+            let view = FreeView { items: &p.items, sel: p.sel, scroll: p.scroll, armed: p.armed, measured: self.disk.is_some() && !self.scanning, ram_free, disk_free, password: !clean::helper_installed(), status: &status };
             draw::render_free(&mut cv, &mut self.painter, &self.theme, &view, s);
         } else {
             let status = match (self.closing.last(), &p.note) {
@@ -891,11 +955,31 @@ impl SeatHandler for App {
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     fn event(app: &mut Self, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        // Keys reach us only while the popup has keyboard focus. The keymap fd
-        // in the Keymap event is closed when the event is dropped.
-        let wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } = event else { return };
+        // Keys reach us only while the popup has keyboard focus. The keymap
+        // turns them into letters for the password; the keys below are raw
+        // codes and need none.
+        let key = match event {
+            wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
+                let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+                if let Ok(Some(km)) = unsafe { xkb::Keymap::new_from_fd(&ctx, fd, size as usize, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS) } {
+                    app.xkb_state = Some(xkb::State::new(&km));
+                }
+                return;
+            }
+            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+                if let Some(st) = app.xkb_state.as_mut() {
+                    st.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                }
+                return;
+            }
+            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => key,
+            _ => return,
+        };
         if app.popup.is_none() {
             return;
+        }
+        if app.asking.is_some() {
+            return app.password_key(key);
         }
         let page = POPUP_ROWS as isize - 1;
         match key {
@@ -1011,14 +1095,17 @@ fn main() {
 
     // `sysbar --freeable`: the Free up rows ("x" marks what may be freed).
     if std::env::args().any(|a| a == "--freeable") {
-        let helper = clean::helper_installed();
-        let mut items = clean::memory_items(helper);
-        items.extend(clean::disk_items(helper, |_| {}));
+        let mut items = clean::memory_items();
+        items.extend(clean::disk_items(|_| {}));
         for it in items {
             let mark = if it.job.is_some() { "x" } else { " " };
-            let size = it.size.map_or(String::new(), |b| format!("{}M", b >> 20));
+            let size = it.size.map_or(String::new(), clean::gib);
             let note = if it.job.is_some() { it.cost } else { format!("locked: {}", it.why) };
-            println!("{mark} {:<4} {:<40} {size:>7}  {note}", if it.kind == clean::Kind::Memory { "RAM" } else { "DISK" }, it.name);
+            let root = if it.job.as_ref().is_some_and(|j| j.needs_root()) { " (root)" } else { "" };
+            println!("{mark} {:<4} {:<40} {size:>7}  {note}{root}", if it.kind == clean::Kind::Memory { "RAM" } else { "DISK" }, it.name);
+            for part in &it.parts {
+                println!("         - {part}");
+            }
         }
         return;
     }
@@ -1092,6 +1179,8 @@ fn main() {
         scanning: false,
         freeing: None,
         free_msg: None,
+        asking: None,
+        xkb_state: None,
         exit: false,
     };
     // SYSBAR_TEST_POPUP="text": open the popup at start, to see how it looks;

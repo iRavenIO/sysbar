@@ -1,17 +1,18 @@
 #!/bin/sh
 # sysbar-clean ACTION: frees memory or disk space for sysbar's Free up list.
-# Runs as root through sudo, without a password, so it takes one action name
-# from the fixed list below and nothing else: never a path, a size or a pid.
-# Every run is logged to the journal. The last line says "done" when it worked.
+# Runs as root: sysbar starts it with sudo and the password typed into its
+# popup, or without a password once install-clean.sh put a root-owned copy in
+# /usr/local/sbin. It takes one action name from the fixed list below and
+# nothing else: never a path, a size or a pid. Every run is logged to the
+# journal. The last line says "done" when it worked.
 #
-#   drop-caches     write dirty pages, then drop the clean file cache
-#   zram-compact    compact the zram pools
-#   compact-memory  defragment free memory
-#   swap-cycle      bring swap back into RAM (refused unless it fits)
-#   journal         rotate, then vacuum the journal to 100M
-#   coredumps       delete systemd-coredump's crash dumps
-#   pacman          keep one version of each installed package, none of the rest
-#   fstrim          hand freed blocks of / back to the disk image
+#   free-ram   write dirty pages, drop the clean file cache, compact zram and
+#              free memory, then bring swap back into RAM if it fits with 1G
+#              to spare
+#   journal    rotate, then vacuum the journal to 100M
+#   coredumps  delete systemd-coredump's crash dumps
+#   pacman     keep one version of each installed package, none of the rest
+#   fstrim     hand freed blocks of / back to the disk image
 set -eu
 exec 2>&1
 PATH=/usr/bin:/usr/sbin
@@ -20,34 +21,33 @@ die() { echo "sysbar-clean: $*"; exit 1; }
 kb() { awk -v k="$1:" '$1 == k { print $2 }' /proc/meminfo; }
 action=${1:-}
 case $action in
-drop-caches | zram-compact | compact-memory | swap-cycle | journal | coredumps | pacman | fstrim) ;;
-*) die "usage: sysbar-clean drop-caches|zram-compact|compact-memory|swap-cycle|journal|coredumps|pacman|fstrim" ;;
+free-ram | journal | coredumps | pacman | fstrim) ;;
+*) die "usage: sysbar-clean free-ram|journal|coredumps|pacman|fstrim" ;;
 esac
 logger -t sysbar-clean "$user ran $action"
 detail=
 case $action in
-drop-caches)
+free-ram)
 	sync
 	echo 3 >/proc/sys/vm/drop_caches
-	;;
-zram-compact)
 	for z in /sys/block/zram*/compact; do
-		[ -e "$z" ] && echo 1 >"$z"
+		if [ -e "$z" ]; then echo 1 >"$z"; fi
 	done
-	;;
-compact-memory)
 	echo 1 >/proc/sys/vm/compact_memory
-	;;
-swap-cycle)
-	# Swap comes back only when it fits with 1G to spare.
 	used=$(($(kb SwapTotal) - $(kb SwapFree)))
 	avail=$(kb MemAvailable)
-	[ $((used + 1048576)) -lt "$avail" ] || die "refused: $((used / 1024))M swapped, only $((avail / 1024))M available"
-	# Each device goes back on with the priority it had.
-	tail -n +2 /proc/swaps | while read -r dev _ _ _ prio; do
-		swapoff "$dev"
-		if [ "$prio" -ge 0 ]; then swapon -p "$prio" "$dev"; else swapon "$dev"; fi
-	done
+	if [ "$used" -eq 0 ]; then
+		:
+	elif [ $((used + 1048576)) -lt "$avail" ]; then
+		# Each device goes back on with the priority it had.
+		tail -n +2 /proc/swaps | while read -r dev _ _ _ prio; do
+			swapoff "$dev"
+			if [ "$prio" -ge 0 ]; then swapon -p "$prio" "$dev"; else swapon "$dev"; fi
+		done
+		detail="swap emptied"
+	else
+		detail="$((used / 1024))M stays in swap (only $((avail / 1024))M free)"
+	fi
 	;;
 journal)
 	journalctl --rotate >/dev/null

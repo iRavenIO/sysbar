@@ -1,54 +1,68 @@
-//! Freeing memory and disk space: what can be freed now, how much, and what
-//! it costs.
+//! Freeing memory and disk space: what can be freed, how much, and what it
+//! costs.
+//!
+//! Two rows do the work by themselves: "Free RAM now" (cached files out of
+//! RAM, zram and free memory compacted, swap emptied when it fits) and "Clean
+//! everything safe" (every cache, log and old package that comes back by
+//! itself). What only you can decide on (downloaded models, the Go module
+//! cache, the trash, a cache sysbar does not know) stays a row of its own.
 //!
 //! Memory is read in a moment from /proc and /sys, so it is read on every
-//! tick. The disk is measured by walking folders, which takes a second or two,
-//! so it is measured on a worker thread (`spawn_scan`), as is every freeing
-//! (`spawn_free`); both send their result back through the event loop's channel.
-//! Workers drop sysbar's real-time priority first, so a big delete never
-//! competes with the desktop.
+//! tick. The disk is measured by walking folders, which takes a second or
+//! two, so it is measured on a worker thread (`spawn_scan`), as is every
+//! freeing (`spawn_free`); both send their result back through the event
+//! loop's channel. Workers drop sysbar's real-time priority first, so a big
+//! delete never competes with the desktop.
 //!
-//! Caches in your home are deleted by sysbar itself, as you: only the contents
-//! of a known folder, never following a link and never leaving the
-//! filesystem. Everything else goes through the sysbar-clean helper, which
-//! takes an action name from a fixed list and never a path
-//! (contrib/install-clean.sh); without it those rows stay locked.
+//! Caches in your home are deleted by sysbar itself, as you: only the
+//! contents of a known folder, never following a link and never leaving the
+//! filesystem. What needs root runs contrib/sysbar-clean, which takes one
+//! action name from a fixed list and never a path: with sudo and the password
+//! typed into the popup, or without a password once install-clean.sh put a
+//! root-owned copy in place.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::stats;
 
+/// The root-owned copy that runs without a password (contrib/install-clean.sh).
 const HELPER: &str = "/usr/local/sbin/sysbar-clean";
-const NO_HELPER: &str = "install the root helper (contrib/install-clean.sh)";
+/// The same script, built in, for sudo with a password.
+const SCRIPT: &str = include_str!("../contrib/sysbar-clean");
 /// Smaller caches are not worth a row.
 const MIN_CACHE: u64 = 20 << 20;
 /// The journal is vacuumed down to this.
 const JOURNAL_KEEP: u64 = 100 << 20;
-/// Swap comes back into RAM only when this much stays available afterwards.
+/// Swap comes back into RAM only when this much stays available afterwards
+/// (the helper checks the same).
 const SWAP_MARGIN: u64 = 1 << 30;
 
-/// What freeing something costs, by cache folder name.
-const CACHE_COSTS: &[(&str, &str)] = &[
-    ("go-build", "the next Go build starts from scratch"),
-    ("huggingface", "models download again when used"),
-    ("uv", "Python packages download again"),
-    ("pip", "Python packages download again"),
-    ("chromium", "sites load slower once"),
-    ("chromium-headless", "sites load slower once"),
-    ("kx", "kx finds nothing until it reindexes"),
-    ("yay", "AUR packages download again"),
-    ("tracker3", "file search reindexes"),
-    ("next-swc", "the next Next.js build downloads it"),
-    ("node-gyp", "native Node modules download headers"),
-    ("bun", "Bun packages download again"),
-    ("gopls", "Go editors reindex once"),
+/// Known cache folders: name, safe to clean without asking, what it costs.
+/// A folder not listed here is left for you to decide on.
+const CACHE_COSTS: &[(&str, bool, &str)] = &[
+    ("go-build", true, "the next Go build starts from scratch"),
+    ("uv", true, "Python packages download again"),
+    ("pip", true, "Python packages download again"),
+    ("chromium", true, "sites load slower once"),
+    ("chromium-headless", true, "sites load slower once"),
+    ("yay", true, "AUR packages download again"),
+    ("tracker3", true, "file search reindexes"),
+    ("next-swc", true, "the next Next.js build downloads it"),
+    ("node-gyp", true, "native Node modules download headers"),
+    ("bun", true, "Bun packages download again"),
+    ("gopls", true, "Go editors reindex once"),
+    ("mesa_shader_cache", true, "shaders compile again once"),
+    ("thumbnails", true, "thumbnails are made again"),
+    ("huggingface", false, "models download again when used"),
+    ("kx", false, "kx finds nothing until it reindexes"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,10 +73,44 @@ pub enum Kind {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Job {
-    /// An action of the sysbar-clean helper, by name.
+    /// An action of the sysbar-clean script, by name; runs as root.
     Root(&'static str),
     /// Everything inside a cache folder of this user, deleted as this user.
     Home(PathBuf),
+    /// Several, one after the other.
+    All(Vec<Job>),
+}
+
+impl Job {
+    pub fn needs_root(&self) -> bool {
+        match self {
+            Job::Root(_) => true,
+            Job::Home(_) => false,
+            Job::All(jobs) => jobs.iter().any(Job::needs_root),
+        }
+    }
+}
+
+/// How a root action becomes root.
+pub enum Auth {
+    /// No root needed, or the root-owned helper: `sudo -n`, no password.
+    None,
+    /// The password typed into the popup, for `sudo -S`.
+    Password(String),
+}
+
+impl Drop for Auth {
+    fn drop(&mut self) {
+        if let Auth::Password(p) = self {
+            wipe(p);
+        }
+    }
+}
+
+/// Overwrites a secret before its memory is given back.
+pub fn wipe(s: &mut String) {
+    unsafe { s.as_bytes_mut().fill(0) };
+    s.clear();
 }
 
 #[derive(Clone, Debug)]
@@ -78,19 +126,17 @@ pub struct Item {
     pub job: Option<Job>,
     /// Why it is locked.
     pub why: String,
+    /// Safe to clean without asking: it goes into "Clean everything safe".
+    pub safe: bool,
+    /// A row that does several things by itself.
+    pub auto: bool,
+    /// What an auto row does, for `sysbar --freeable`.
+    pub parts: Vec<String>,
 }
 
 impl Item {
-    fn new(key: &str, kind: Kind, name: &str, size: Option<u64>, cost: &str, job: Job) -> Self {
-        Item { key: key.into(), kind, name: name.into(), size, cost: cost.into(), job: Some(job), why: String::new() }
-    }
-
-    fn root(key: &str, kind: Kind, name: &str, size: Option<u64>, cost: &str, action: &'static str, helper: bool) -> Self {
-        let mut it = Item::new(key, kind, name, size, cost, Job::Root(action));
-        if !helper {
-            it.lock(NO_HELPER);
-        }
-        it
+    fn new(key: &str, kind: Kind, name: &str, size: Option<u64>, cost: &str, job: Job, safe: bool) -> Self {
+        Item { key: key.into(), kind, name: name.into(), size, cost: cost.into(), job: Some(job), why: String::new(), safe, auto: false, parts: Vec::new() }
     }
 
     pub fn lock(&mut self, why: &str) {
@@ -99,11 +145,12 @@ impl Item {
     }
 }
 
+/// The root-owned helper is installed: root actions need no password.
 pub fn helper_installed() -> bool {
     fs::metadata(HELPER).is_ok()
 }
 
-fn gib(bytes: u64) -> String {
+pub fn gib(bytes: u64) -> String {
     let g = bytes as f64 / (1u64 << 30) as f64;
     if g >= 1.0 { format!("{g:.1}G") } else { format!("{:.0}M", g * 1024.0) }
 }
@@ -139,37 +186,25 @@ fn swap_used(m: &HashMap<String, u64>) -> u64 {
     m.get("SwapTotal").copied().unwrap_or(0).saturating_sub(m.get("SwapFree").copied().unwrap_or(0))
 }
 
-/// What memory can be freed now. Cheap: read on every tick.
-pub fn memory_items(helper: bool) -> Vec<Item> {
+/// The memory row: one press frees what RAM can give. Cheap: read on every tick.
+pub fn memory_items() -> Vec<Item> {
     let m = meminfo();
     let get = |k: &str| m.get(k).copied().unwrap_or(0);
-    let mut out = Vec::new();
-
-    // Clean file cache and reclaimable kernel caches; mapped files stay.
+    // Clean file cache and reclaimable kernel caches; files in use stay.
     let cache = (get("Buffers") + get("Cached") + get("SReclaimable")).saturating_sub(get("Shmem") + get("Mapped"));
-    out.push(Item::root("m:cache", Kind::Memory, "Drop the file cache", Some(cache), "files are read from disk again", "drop-caches", helper));
-
-    if let Some((compressed, used)) = zram() {
-        let waste = used.saturating_sub(compressed);
-        out.push(Item::root("m:zram", Kind::Memory, "Compact zram", Some(waste), "nothing; a moment of CPU", "zram-compact", helper));
-    }
-
-    out.push(Item::root("m:compact", Kind::Memory, "Defragment free memory", None, "nothing; a moment of CPU", "compact-memory", helper));
-
+    let waste = zram().map_or(0, |(compressed, used)| used.saturating_sub(compressed));
     let used = swap_used(&m);
-    let avail = get("MemAvailable");
-    let cost = match zram() {
-        Some((compressed, _)) if compressed > 0 => format!("takes {} of RAM for {} of zram", gib(used), gib(compressed)),
-        _ => "the desktop is slow while it runs".into(),
+    let cost = if used > 0 && used + SWAP_MARGIN <= get("MemAvailable") {
+        format!("cached files out, memory compacted, {} of swap back", gib(used))
+    } else if used > 0 {
+        format!("cached files out, memory compacted; {} of swap stays", gib(used))
+    } else {
+        "cached files out, memory compacted".into()
     };
-    let mut swap = Item::root("m:swap", Kind::Memory, "Bring swap back into RAM", Some(used), &cost, "swap-cycle", helper);
-    if used == 0 {
-        swap.lock("nothing is in swap");
-    } else if used + SWAP_MARGIN > avail {
-        swap.lock(&format!("{} swapped but only {} available: it would run out of memory", gib(used), gib(avail)));
-    }
-    out.push(swap);
-    out
+    let mut it = Item::new("m:free", Kind::Memory, "Free RAM now", Some(cache + waste), &cost, Job::Root("free-ram"), true);
+    it.auto = true;
+    it.parts = vec!["drop the file cache".into(), "compact zram".into(), "compact free memory".into(), "bring swap back when it fits with 1G to spare".into()];
+    vec![it]
 }
 
 /// Bytes on disk under the open directory `fd`, which is consumed. Links are
@@ -240,11 +275,12 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
 
-/// Folders outside ~/.cache that are caches too: (path under home, name, cost).
-const HOME_CACHES: &[(&str, &str, &str)] = &[
-    ("go/pkg/mod", "Go module cache", "Go modules download again"),
-    (".npm/_cacache", "npm cache", "npm packages download again"),
-    (".local/share/Trash", "Trash", "what is in it is gone for good"),
+/// Folders outside ~/.cache that sysbar empties too: path under home, name,
+/// safe to clean without asking, what it costs.
+const HOME_CACHES: &[(&str, &str, bool, &str)] = &[
+    (".npm/_cacache", "npm cache", true, "npm packages download again"),
+    ("go/pkg/mod", "Go module cache", false, "Go modules download again; no offline builds"),
+    (".local/share/Trash", "Trash", false, "what is in it is gone for good"),
 ];
 
 /// The only folders sysbar empties: a folder right inside ~/.cache, or one of
@@ -254,7 +290,7 @@ fn allowed(path: &Path) -> bool {
     if home.as_os_str().is_empty() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return false;
     }
-    path.parent() == Some(&home.join(".cache")) || HOME_CACHES.iter().any(|(p, _, _)| path == home.join(p))
+    path.parent() == Some(&home.join(".cache")) || HOME_CACHES.iter().any(|(p, _, _, _)| path == home.join(p))
 }
 
 /// Installed package names, from pacman's database.
@@ -307,18 +343,36 @@ fn pacman_old() -> u64 {
         .sum()
 }
 
-/// Disk rows biggest first.
-fn by_size(mut v: Vec<Item>) -> Vec<Item> {
-    v.sort_by_key(|i| std::cmp::Reverse(i.size));
-    v
+/// The disk rows from what was found: one "Clean everything safe" row for
+/// all that is safe, then everything else biggest first, to free by hand.
+fn disk_rows(found: &[Item], fstrim: bool) -> Vec<Item> {
+    let (safe, rest): (Vec<&Item>, Vec<&Item>) = found.iter().partition(|i| i.safe && i.job.is_some());
+    let mut out = Vec::new();
+    if !safe.is_empty() {
+        let mut jobs: Vec<Job> = safe.iter().filter_map(|i| i.job.clone()).collect();
+        if fstrim {
+            // Last: hands what was just freed back to the Mac's disk image.
+            jobs.push(Job::Root("fstrim"));
+        }
+        let size = safe.iter().filter_map(|i| i.size).sum();
+        let cost = format!("{} caches, old packages and logs; they come back by themselves", safe.len());
+        let mut it = Item::new("d:safe", Kind::Disk, "Clean everything safe", Some(size), &cost, Job::All(jobs), true);
+        it.auto = true;
+        it.parts = safe.iter().map(|i| format!("{} {}", i.name, i.size.map_or(String::new(), gib))).collect();
+        out.push(it);
+    }
+    let mut rest: Vec<Item> = rest.into_iter().cloned().collect();
+    rest.sort_by_key(|i| std::cmp::Reverse(i.size));
+    out.extend(rest);
+    out
 }
 
 /// What disk space can be freed. Slow (walks folders; after the file cache
 /// was dropped, many seconds): run it on a worker. `progress` gets the rows
 /// found so far after each one, so they can be shown while it goes on.
-pub fn disk_items(helper: bool, mut progress: impl FnMut(Vec<Item>)) -> Vec<Item> {
+pub fn disk_items(mut progress: impl FnMut(Vec<Item>)) -> Vec<Item> {
     let home = home();
-    let mut out = Vec::new();
+    let mut found = Vec::new();
 
     if let Ok(dir) = fs::read_dir(home.join(".cache")) {
         for e in dir.flatten() {
@@ -328,36 +382,32 @@ pub fn disk_items(helper: bool, mut progress: impl FnMut(Vec<Item>)) -> Vec<Item
             }
             let Some(size) = measure(&path, false).filter(|s| *s >= MIN_CACHE) else { continue };
             let name = e.file_name().to_string_lossy().into_owned();
-            let cost = CACHE_COSTS.iter().find(|(n, _)| *n == name).map_or("the app that uses it fills it again", |(_, c)| c);
-            out.push(Item::new(&format!("h:{name}"), Kind::Disk, &format!("~/.cache/{name}"), Some(size), cost, Job::Home(path)));
-            progress(by_size(out.clone()));
+            let (safe, cost) = CACHE_COSTS.iter().find(|(n, _, _)| *n == name).map_or((false, "unknown to sysbar: the app that uses it fills it again"), |(_, s, c)| (*s, *c));
+            found.push(Item::new(&format!("h:{name}"), Kind::Disk, &format!("~/.cache/{name}"), Some(size), cost, Job::Home(path), safe));
+            progress(disk_rows(&found, false));
         }
     }
-    for (rel, name, cost) in HOME_CACHES {
+    for (rel, name, safe, cost) in HOME_CACHES {
         let path = home.join(rel);
         if let Some(size) = measure(&path, false).filter(|s| *s >= MIN_CACHE) {
-            out.push(Item::new(&format!("h:{rel}"), Kind::Disk, name, Some(size), cost, Job::Home(path)));
-            progress(by_size(out.clone()));
+            found.push(Item::new(&format!("h:{rel}"), Kind::Disk, name, Some(size), cost, Job::Home(path), *safe));
+            progress(disk_rows(&found, false));
         }
     }
 
     let dumps = measure(Path::new("/var/lib/systemd/coredump"), false).unwrap_or(0);
     if dumps > 0 {
-        out.push(Item::root("r:coredumps", Kind::Disk, "Crash dumps (systemd-coredump)", Some(dumps), "past crashes can no longer be examined", "coredumps", helper));
+        found.push(Item::new("r:coredumps", Kind::Disk, "Crash dumps", Some(dumps), "past crashes can no longer be examined", Job::Root("coredumps"), true));
     }
     let journal = measure(Path::new("/var/log/journal"), false).unwrap_or(0);
     if journal > JOURNAL_KEEP {
-        out.push(Item::root("r:journal", Kind::Disk, "System journal, keep 100M", Some(journal - JOURNAL_KEEP), "older system logs are gone", "journal", helper));
+        found.push(Item::new("r:journal", Kind::Disk, "System journal, keep 100M", Some(journal - JOURNAL_KEEP), "older system logs are gone", Job::Root("journal"), true));
     }
     let pkgs = pacman_old();
     if pkgs > 0 {
-        out.push(Item::root("r:pacman", Kind::Disk, "Old package versions (pacman)", Some(pkgs), "no downgrade from the local cache", "pacman", helper));
+        found.push(Item::new("r:pacman", Kind::Disk, "Old package versions", Some(pkgs), "no downgrade from the local cache", Job::Root("pacman"), true));
     }
-
-    let mut out = by_size(out);
-    // Not a size: it hands space already freed back to the Mac's disk image.
-    out.push(Item::root("r:fstrim", Kind::Disk, "Give freed space back to the Mac", None, "nothing; takes a minute", "fstrim", helper));
-    out
+    disk_rows(&found, true)
 }
 
 /// Lowers the calling thread: normal scheduling instead of real time, nice
@@ -374,13 +424,35 @@ fn background() {
     }
 }
 
-/// Runs the helper and reads what it says. SIGCHLD is ignored in sysbar, so
-/// the kernel reaps the child and there is no exit status to wait for: the
-/// helper's last line says how it went ("done", or why not).
-fn run_helper(action: &str) -> Result<String, String> {
+/// The built-in script, written where only this user can reach it, for sudo
+/// to run with a password.
+fn script_file() -> Result<PathBuf, String> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).ok_or("no XDG_RUNTIME_DIR")?;
+    let path = dir.join("sysbar-clean");
+    let _ = fs::remove_file(&path);
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o700).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(SCRIPT.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o700));
+    Ok(path)
+}
+
+/// Runs a root action and reads what it says. SIGCHLD is ignored in sysbar,
+/// so the kernel reaps the child and there is no exit status to wait for:
+/// the script's last line says how it went ("done", or why not).
+fn run_root(action: &str, auth: &Auth) -> Result<String, String> {
     let mut cmd = Command::new("sudo");
-    cmd.args(["-n", HELPER, action]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // The helper's shell must be able to wait for what it starts.
+    match auth {
+        Auth::Password(_) => {
+            let script = script_file()?;
+            // -k: always read the password, never a cached sudo login.
+            cmd.args(["-S", "-k", "-p", "", "/bin/sh"]).arg(script).arg(action);
+        }
+        Auth::None => {
+            cmd.args(["-n", HELPER, action]);
+        }
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The script's shell must be able to wait for what it starts.
     unsafe {
         cmd.pre_exec(|| {
             libc::signal(libc::SIGCHLD, libc::SIG_DFL);
@@ -388,6 +460,11 @@ fn run_helper(action: &str) -> Result<String, String> {
         });
     }
     let mut child = cmd.spawn().map_err(|e| format!("sudo: {e}"))?;
+    if let (Some(mut stdin), Auth::Password(p)) = (child.stdin.take(), auth) {
+        let mut line = p.clone() + "\n";
+        let _ = stdin.write_all(line.as_bytes());
+        wipe(&mut line);
+    }
     let (mut out, mut err) = (String::new(), String::new());
     if let Some(mut o) = child.stdout.take() {
         let _ = o.read_to_string(&mut out);
@@ -398,7 +475,8 @@ fn run_helper(action: &str) -> Result<String, String> {
     let last = |t: &str| t.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_string);
     match last(&out) {
         Some(l) if l == "done" || l.starts_with("done ") => Ok(l.trim_start_matches("done").trim().to_string()),
-        o => Err(last(&err).or(o).unwrap_or_else(|| "the helper said nothing".into())),
+        _ if err.contains("incorrect password") || err.contains("Sorry, try again") => Err("wrong password".into()),
+        o => Err(last(&err).or(o).unwrap_or_else(|| "sudo said nothing".into())),
     }
 }
 
@@ -406,8 +484,12 @@ fn disk_free() -> u64 {
     stats::disk("/").map_or(0, |(_, free)| free as u64)
 }
 
+fn mem_free() -> u64 {
+    meminfo().get("MemFree").copied().unwrap_or(0)
+}
+
 /// Frees what a job names. Ok carries what to tell, e.g. "freed 7.3G".
-pub fn run(job: &Job) -> Result<String, String> {
+pub fn run(job: &Job, auth: &Auth) -> Result<String, String> {
     match job {
         Job::Home(path) => {
             if !allowed(path) {
@@ -415,26 +497,38 @@ pub fn run(job: &Job) -> Result<String, String> {
             }
             measure(path, true).map(|n| format!("freed {}", gib(n))).ok_or_else(|| format!("cannot open {}", path.display()))
         }
+        Job::Root("free-ram") => {
+            let before = mem_free();
+            let said = run_root("free-ram", auth)?;
+            let freed = format!("{} more RAM free", gib(mem_free().saturating_sub(before)));
+            Ok(if said.is_empty() { freed } else { format!("{freed}, {said}") })
+        }
+        Job::Root("fstrim") => {
+            let said = run_root("fstrim", auth)?;
+            Ok(said.parse::<u64>().map_or("done".into(), |n| format!("{} handed back to the Mac", gib(n))))
+        }
         Job::Root(action) => {
-            let mem = |k: &str| meminfo().get(k).copied().unwrap_or(0);
-            let before = match *action {
-                "drop-caches" => mem("MemFree"),
-                "zram-compact" => zram().map_or(0, |z| z.1),
-                "swap-cycle" => swap_used(&meminfo()),
-                _ => disk_free(),
-            };
-            let said = run_helper(action)?;
-            Ok(match *action {
-                "drop-caches" => format!("freed {}", gib(mem("MemFree").saturating_sub(before))),
-                "zram-compact" => format!("freed {}", gib(before.saturating_sub(zram().map_or(0, |z| z.1)))),
-                "swap-cycle" => format!("moved {} back into RAM", gib(before.saturating_sub(swap_used(&meminfo())))),
-                "compact-memory" => "done".into(),
-                "fstrim" => match said.parse::<u64>() {
-                    Ok(n) => format!("{} handed back to the Mac", gib(n)),
-                    Err(_) => "done".into(),
-                },
-                _ => format!("freed {}", gib(disk_free().saturating_sub(before))),
-            })
+            let before = disk_free();
+            run_root(action, auth)?;
+            Ok(format!("freed {}", gib(disk_free().saturating_sub(before))))
+        }
+        Job::All(jobs) => {
+            let before = disk_free();
+            let mut failed: Vec<String> = Vec::new();
+            for j in jobs {
+                match run(j, auth) {
+                    // A wrong password fails every root part the same way: say it once.
+                    Err(e) if e == "wrong password" => return Err(e),
+                    Err(e) => failed.push(e),
+                    Ok(_) => {}
+                }
+            }
+            let freed = gib(disk_free().saturating_sub(before));
+            match failed.len() {
+                0 => Ok(format!("freed {freed}")),
+                n if n == jobs.len() => Err(failed.join("; ")),
+                n => Ok(format!("freed {freed}; {n} not freed: {}", failed[0])),
+            }
         }
     }
 }
@@ -444,17 +538,19 @@ pub fn run(job: &Job) -> Result<String, String> {
 pub fn spawn_scan(scanned: impl Fn(Vec<Item>, bool) + Send + 'static) {
     let _ = std::thread::Builder::new().name("sysbar-scan".into()).spawn(move || {
         background();
-        let all = disk_items(helper_installed(), |part| scanned(part, false));
+        let all = disk_items(|part| scanned(part, false));
         scanned(all, true);
     });
 }
 
 /// Frees on a worker thread, then measures the disk again.
-pub fn spawn_free(job: Job, freed: impl FnOnce(Result<String, String>) + Send + 'static, scanned: impl Fn(Vec<Item>, bool) + Send + 'static) {
+pub fn spawn_free(job: Job, auth: Auth, freed: impl FnOnce(Result<String, String>) + Send + 'static, scanned: impl Fn(Vec<Item>, bool) + Send + 'static) {
     let _ = std::thread::Builder::new().name("sysbar-free".into()).spawn(move || {
         background();
-        freed(run(&job));
-        let all = disk_items(helper_installed(), |part| scanned(part, false));
+        let result = run(&job, &auth);
+        drop(auth);
+        freed(result);
+        let all = disk_items(|part| scanned(part, false));
         scanned(all, true);
     });
 }
@@ -505,21 +601,26 @@ mod tests {
         let dir = home().join(format!(".cache/sysbar-test-{}", std::process::id()));
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/a"), vec![1u8; 1 << 20]).unwrap();
-        let said = run(&Job::Home(dir.clone())).unwrap();
+        let said = run(&Job::Home(dir.clone()), &Auth::None).unwrap();
         assert!(said.starts_with("freed "), "{said}");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::remove_dir(&dir).unwrap();
-        assert!(run(&Job::Home(home().join("Documents"))).is_err(), "only known caches");
+        assert!(run(&Job::Home(home().join("Documents")), &Auth::None).is_err(), "only known caches");
     }
 
     #[test]
-    fn swap_back_is_locked_when_it_does_not_fit() {
-        let items = memory_items(true);
-        let swap = items.iter().find(|i| i.key == "m:swap").unwrap();
-        let m = meminfo();
-        let (used, avail) = (swap_used(&m), m["MemAvailable"]);
-        if used + SWAP_MARGIN > avail {
-            assert!(swap.job.is_none(), "offered with {used} swapped and {avail} available");
-        }
+    fn safe_rows_go_into_one_and_the_rest_stay() {
+        let home = |n: &str, size: u64, safe: bool| Item::new(n, Kind::Disk, n, Some(size << 20), "", Job::Home(PathBuf::from(n)), safe);
+        let mut locked = home("locked", 900, true);
+        locked.lock("why");
+        let rows = disk_rows(&[home("a", 100, true), home("models", 500, false), home("b", 50, true), locked], true);
+        let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["d:safe", "locked", "models"]);
+        assert_eq!(rows[0].size, Some(150 << 20));
+        let Some(Job::All(jobs)) = &rows[0].job else { panic!("one job for all") };
+        assert_eq!(jobs.len(), 3, "a, b and fstrim");
+        assert_eq!(jobs.last(), Some(&Job::Root("fstrim")));
+        assert!(rows[0].job.as_ref().unwrap().needs_root());
+        assert!(!rows[2].job.as_ref().unwrap().needs_root());
     }
 }

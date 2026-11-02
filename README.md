@@ -62,35 +62,43 @@ scopes whose name contains `name`.
 ## Free up memory and disk
 
 Super Alt C (`sysbar --free`), or Tab in the process list, shows what can be
-freed, how much, and what freeing it costs. Same keys: Enter twice frees the
-selected row, Tab goes back to the process list, dim rows are locked and
-Enter on one says why.
+freed, how much, and what freeing it costs. Enter twice, or two clicks,
+frees the selected row; Tab goes back to the process list; dim rows are
+locked and Enter on one says why.
 
-- Memory, read on every tick: drop the file cache, compact zram, defragment
-  free memory, and bring swap back into RAM. The last one is locked unless
-  everything in swap fits in available memory with 1G to spare; with zram it
-  takes more RAM than it gives back, and the row says how much.
-- Disk, measured on a worker thread when the list opens (rows appear as they
-  are measured): every folder in `~/.cache` over 20M, the Go module cache,
-  the npm cache, the trash, crash dumps, the journal down to 100M, old
-  pacman package versions, and `fstrim`, which hands freed space back to the
-  Mac's disk image. Biggest first.
+- **Free RAM now** does it all in one go: writes dirty pages, drops the
+  clean file cache, compacts zram and free memory, then brings swap back
+  into RAM if all of it fits with 1G to spare (with zram that takes more RAM
+  than it gives back, so it is skipped otherwise, and the row says so).
+- **Clean everything safe** empties, in one go, all that comes back by
+  itself: build and download caches (go-build, uv, pip, chromium, yay,
+  tracker3, next-swc, node-gyp, bun, gopls, npm, ...), crash dumps, the
+  journal down to 100M and old pacman package versions, then runs `fstrim`
+  to hand the space back to the Mac's disk image.
+- Below a line, what only you should decide on, biggest first, each on its
+  own: downloaded models (huggingface), the Go module cache, the kx index,
+  the trash, and any `~/.cache` folder over 20M that sysbar does not know.
+- The disk is measured on a worker thread when the list opens; rows appear
+  as they are measured. `sysbar --freeable` prints the list, with what the
+  two big rows do.
 - Caches in your home are emptied by sysbar itself, as you: only a folder
   right inside `~/.cache` or one of the few above, never following a link,
-  never entering another filesystem. The rest runs as root through the
-  `sysbar-clean` helper; until it is installed those rows stay locked:
+  never entering another filesystem.
+- What needs root (Free RAM now, crash dumps, the journal, packages, fstrim)
+  asks for your password in the popup when you press it, and runs the
+  built-in `contrib/sysbar-clean` through `sudo -S -k`. The password goes
+  to sudo only and is wiped from memory right after. The script takes one
+  action name from a fixed list (`free-ram`, `journal`, `coredumps`,
+  `pacman`, `fstrim`), never a path, and logs every run
+  (`journalctl -t sysbar-clean`). To skip the password, install a root-owned
+  copy that runs without one:
 
       sudo sh contrib/install-clean.sh
 
-  It needs no password, so it takes one action name from a fixed list
-  (`drop-caches`, `zram-compact`, `compact-memory`, `swap-cycle`, `journal`,
-  `coredumps`, `pacman`, `fstrim`) and never a path, checks again that swap
-  fits before bringing it back, and logs every run (`journalctl -t sysbar-clean`).
 - Freeing runs on a worker thread with normal scheduling, nice 10 and the
   lowest disk priority, so the row, the popup and the desktop stay quick.
-  One thing at a time; the foot line says how much was freed.
-
-`sysbar --freeable` prints the list (`x` marks what may be freed).
+  One thing at a time; the foot line says how much was freed, and sysbar's
+  log (`journalctl --user -u sysbar`) keeps what was freed.
 
 ## Keys
 

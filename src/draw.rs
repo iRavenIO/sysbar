@@ -440,12 +440,14 @@ pub struct FreeView<'a> {
     /// Memory and disk free now.
     pub ram_free: u64,
     pub disk_free: u64,
+    /// Root jobs ask for the password (no password-free helper installed).
+    pub password: bool,
     pub status: &'a str,
 }
 
-/// The Free up list: memory first, then the disk, biggest first. What can
-/// be freed is bright, with what freeing it costs; locked rows are dim and
-/// say why.
+/// The Free up list: the two rows that do it all by themselves, a line, then
+/// what you decide on, biggest first. What can be freed is bright, with what
+/// freeing it costs; locked rows are dim and say why.
 pub fn render_free(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &FreeView, scale: i32) {
     let s = scale;
     cv.fill(0, 0, cv.w, cv.h, theme.ok);
@@ -470,6 +472,9 @@ pub fn render_free(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &FreeView
         if selected {
             cv.fill_alpha(4 * s, top, cv.w - 14 * s, POPUP_ROW * s, if v.armed { theme.alert } else { theme.sep }, if v.armed { 90 } else { 255 });
         }
+        if i > 0 && v.items[i - 1].auto && !it.auto && i > v.scroll {
+            cv.fill(pad, top, cv.w - 2 * pad, s, theme.sep);
+        }
         let base = mid(top, POPUP_ROW * s, p);
         let fg = if it.job.is_some() { theme.fg } else { theme.label };
         let tag = match it.kind {
@@ -483,7 +488,8 @@ pub fn render_free(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &FreeView
         p.text(cv, col_name, base, &name, fg);
         right(cv, p, col_size, base, &size, fg);
         let (note, color) = if selected && v.armed {
-            ("Enter again to free it".to_string(), theme.alert)
+            let root = v.password && it.job.as_ref().is_some_and(|j| j.needs_root());
+            (if root { "Enter again, then your password" } else { "Enter again to free it" }.to_string(), theme.alert)
         } else if it.job.is_none() {
             (it.why.clone(), theme.label)
         } else {
@@ -498,7 +504,7 @@ pub fn render_free(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &FreeView
     let base = mid(total_top, POPUP_ROW * s, p);
     let reachable: u64 = v.items.iter().filter(|i| i.kind == Kind::Disk && i.job.is_some()).filter_map(|i| i.size).sum();
     if v.measured {
-        p.text(cv, col_name, base, "the disk rows together", theme.fg);
+        p.text(cv, col_name, base, "all the disk rows", theme.fg);
         let r = gib(reachable);
         right(cv, p, col_size, base, &r, theme.fg);
     } else {
@@ -509,7 +515,7 @@ pub fn render_free(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &FreeView
 
     let foot_top = total_top + POPUP_ROW * s;
     let foot = mid(foot_top, POPUP_FOOT * s, p);
-    let keys = "\u{2191}\u{2193} move   Enter free   Tab running apps   Esc   dim: locked";
+    let keys = "\u{2191}\u{2193} move   Enter or click twice: free   Tab running apps   Esc   dim: locked";
     let (text, color) = if v.status.is_empty() { (keys, theme.label) } else { (v.status, theme.warn) };
     p.text(cv, pad, foot, text, color);
 }

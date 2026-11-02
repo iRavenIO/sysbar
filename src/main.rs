@@ -906,6 +906,7 @@ impl OutputHandler for App {
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         if self.is_popup(layer.wl_surface()) {
+            self.cancel_asking();
             self.popup = None;
         } else {
             self.exit = true;

@@ -16,14 +16,18 @@
 //! shell restart or reload), Hyprland's event socket says so and the row is
 //! made again, which puts it under the bar once more.
 //!
-//! `sysbar --show` opens the popup by hand (Super Alt Delete).
+//! `sysbar --show` opens the popup by hand (Super Alt Delete). Tab switches it
+//! to Free up: memory and disk space that can be freed, with what each costs
+//! (`sysbar --free`, Super Alt C). sysbar binds those keys itself, through
+//! Hyprland's control socket, again after every config reload.
 
+mod clean;
 mod draw;
 mod procs;
 mod stats;
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
 use std::process::Command;
@@ -59,7 +63,7 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
 };
 
-use draw::{Canvas, Painter, PopupView, Theme, HISTORY, POPUP_H, POPUP_ROWS, POPUP_W};
+use draw::{Canvas, FreeView, Painter, PopupView, Theme, HISTORY, POPUP_H, POPUP_ROWS, POPUP_W};
 use stats::{Collector, Metric};
 
 /// Row height in logical pixels.
@@ -69,12 +73,34 @@ const BAR_NAMESPACE: &str = "omarchy-bar";
 /// The popup's title when it is opened by hand.
 const SHOW_REASON: &str = "Everything running, heaviest first";
 
+/// sysbar's own keys: keys as Hyprland's Lua writes them, then modmask and
+/// key as `hyprctl binds` lists them, sysbar's argument, and a description.
+const KEYS: &[(&str, u32, &str, &str, &str)] = &[
+    ("SUPER + ALT + Delete", 72, "Delete", "--show", "System processes"),
+    ("SUPER + ALT + BACKSPACE", 72, "BACKSPACE", "--show", "System processes"),
+    ("SUPER + ALT + C", 72, "C", "--free", "Free up memory and disk"),
+];
+
 /// What the side threads tell the event loop.
 enum Note {
     /// The bar's layer opened again.
     BarOpened,
     /// `sysbar --show` asked for the popup.
     Show,
+    /// `sysbar --free` asked for the Free up list.
+    Free,
+    /// Disk rows: those measured so far, or (true) all of them.
+    Scanned(Vec<clean::Item>, bool),
+    /// Freeing finished: what to tell, or why it failed.
+    Freed(Result<String, String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// Everything running, as a tree.
+    Running,
+    /// Memory and disk space that can be freed.
+    Free,
 }
 const TICK: Duration = Duration::from_secs(2);
 /// Do not repeat the spoken GPU warning more often than this.
@@ -87,6 +113,7 @@ const GRACE: Duration = Duration::from_secs(3);
 
 // Linux input key codes (the compositor sends these raw; no keymap is needed).
 const KEY_ESC: u32 = 1;
+const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_KPENTER: u32 = 96;
 const KEY_UP: u32 = 103;
@@ -104,9 +131,12 @@ struct Popup {
     configured: bool,
     buffer: Option<Buffer>,
     reason: String,
+    view: View,
     snap: procs::Snapshot,
     /// Keys of the open groups.
     open: HashSet<String>,
+    /// The Free up rows.
+    items: Vec<clean::Item>,
     /// The selected row, by index into the rows in view and by key, so it
     /// stays on the same thing when the list is scanned again.
     sel: usize,
@@ -114,8 +144,8 @@ struct Popup {
     /// First row in view.
     scroll: usize,
     armed: bool,
-    /// Why the selected row cannot be closed, after Enter on it.
-    note: Option<&'static str>,
+    /// Why Enter did nothing on the selected row (it is locked, say).
+    note: Option<String>,
     /// Opened by hand: closing it starts no snooze.
     manual: bool,
 }
@@ -163,7 +193,24 @@ struct App {
     locked_all: bool,
     /// The lock limit the last whole lock was tried with.
     tried_limit: u64,
+    /// Where workers send their results.
+    notes: channel::Sender<Note>,
+    /// The disk rows of Free up, once measured.
+    disk: Option<Vec<clean::Item>>,
+    scanning: bool,
+    /// What is being freed: key and name. One thing at a time.
+    freeing: Option<(String, String)>,
+    /// How the last freeing went.
+    free_msg: Option<String>,
     exit: bool,
+}
+
+/// The keys of the rows in view, in order.
+fn row_keys(p: &Popup) -> Vec<String> {
+    match p.view {
+        View::Running => p.snap.rows(&p.open).iter().map(|r| r.node.key.clone()).collect(),
+        View::Free => p.items.iter().map(|i| i.key.clone()).collect(),
+    }
 }
 
 /// The first row in view, moved only as far as needed to show `sel`.
@@ -191,20 +238,26 @@ fn create_row(compositor: &CompositorState, layer_shell: &LayerShell, qh: &Queue
 }
 
 /// Follows Hyprland's event socket on its own thread and sends a message each
-/// time the bar's layer opens. Reconnects after a lost socket; without Hyprland
-/// it just ends, and the row stays where it is.
-fn watch_bar(tx: channel::Sender<Note>) {
-    let path = match (std::env::var("XDG_RUNTIME_DIR"), std::env::var("HYPRLAND_INSTANCE_SIGNATURE")) {
-        (Ok(run), Ok(sig)) => format!("{run}/hypr/{sig}/.socket2.sock"),
+/// time the bar's layer opens. Binds sysbar's keys on connecting and after
+/// every config reload (a reload drops them). Reconnects after a lost socket;
+/// without Hyprland it just ends, and the row stays where it is.
+fn watch_hyprland(tx: channel::Sender<Note>) {
+    let dir = match (std::env::var("XDG_RUNTIME_DIR"), std::env::var("HYPRLAND_INSTANCE_SIGNATURE")) {
+        (Ok(run), Ok(sig)) => format!("{run}/hypr/{sig}"),
         _ => return,
     };
+    let (events, ctl) = (format!("{dir}/.socket2.sock"), format!("{dir}/.socket.sock"));
     let want = format!("openlayer>>{BAR_NAMESPACE}");
     std::thread::spawn(move || loop {
-        if let Ok(stream) = UnixStream::connect(&path) {
+        if let Ok(stream) = UnixStream::connect(&events) {
+            register_keys(&ctl);
             for line in BufReader::new(stream).lines() {
                 let Ok(line) = line else { break };
                 if line == want && tx.send(Note::BarOpened).is_err() {
                     return;
+                }
+                if line.starts_with("configreloaded>>") {
+                    register_keys(&ctl);
                 }
             }
         }
@@ -212,12 +265,60 @@ fn watch_bar(tx: channel::Sender<Note>) {
     });
 }
 
+/// One request to Hyprland's control socket, and its answer.
+fn hypr_request(ctl: &str, msg: &str) -> Option<String> {
+    let mut s = UnixStream::connect(ctl).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.write_all(msg.as_bytes()).ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+fn lua_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Binds sysbar's keys through Hyprland's Lua `eval`, each only when that key
+/// is not bound yet (by bindings.lua, say), so nothing is bound twice. Nothing
+/// is written to a config file. SYSBAR_KEYS=none turns it off.
+fn register_keys(ctl: &str) {
+    if std::env::var("SYSBAR_KEYS").is_ok_and(|v| v == "none") {
+        return;
+    }
+    let Some(binds) = hypr_request(ctl, "/binds") else { return };
+    let mut taken = HashSet::new();
+    let mut modmask = None;
+    for line in binds.lines().map(str::trim) {
+        if let Some(m) = line.strip_prefix("modmask: ") {
+            modmask = m.parse::<u32>().ok();
+        } else if let (Some(k), Some(m)) = (line.strip_prefix("key: "), modmask) {
+            taken.insert((m, k.to_lowercase()));
+        }
+    }
+    // After an install over it, the running file's name ends in " (deleted)".
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_string()).unwrap_or_else(|_| "sysbar".into());
+    for (keys, mask, key, arg, desc) in KEYS {
+        if taken.contains(&(*mask, key.to_lowercase())) {
+            continue;
+        }
+        let cmd = format!("'{}' {arg}", exe.replace('\'', r"'\''"));
+        let lua = format!("hl.bind({}, hl.dsp.exec_cmd({}), {{ description = {} }})", lua_str(keys), lua_str(&cmd), lua_str(desc));
+        match hypr_request(ctl, &format!("/eval {lua}")) {
+            Some(r) if r.trim() == "ok" => eprintln!("sysbar: bound {keys}"),
+            r => eprintln!("sysbar: could not bind {keys}: {}", r.unwrap_or_default().trim()),
+        }
+    }
+}
+
 /// The abstract socket `sysbar --show` writes to, one per user.
 fn show_addr() -> std::io::Result<SocketAddr> {
     SocketAddr::from_abstract_name(format!("sysbar-{}", unsafe { libc::getuid() }).as_bytes())
 }
 
-/// Waits on its own thread for `sysbar --show`; all it can do is open the popup.
+/// Waits on its own thread for `sysbar --show` and `--free`; all they can do
+/// is open the popup.
 fn watch_show(tx: channel::Sender<Note>) {
     let Ok(sock) = show_addr().and_then(|a| UnixDatagram::bind_addr(&a)) else {
         eprintln!("sysbar: show socket: {}", std::io::Error::last_os_error());
@@ -226,7 +327,12 @@ fn watch_show(tx: channel::Sender<Note>) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 16];
         while let Ok(n) = sock.recv(&mut buf) {
-            if &buf[..n] == b"show" && tx.send(Note::Show).is_err() {
+            let note = match &buf[..n] {
+                b"show" => Note::Show,
+                b"free" => Note::Free,
+                _ => continue,
+            };
+            if tx.send(note).is_err() {
                 return;
             }
         }
@@ -334,7 +440,7 @@ impl App {
             }
         }
         if self.popup.is_some() {
-            self.refresh_apps();
+            self.refresh();
             self.draw_popup();
         }
         self.draw(qh);
@@ -376,8 +482,10 @@ impl App {
             configured: false,
             buffer: None,
             reason,
+            view: View::Running,
             snap: procs::Snapshot::empty(),
             open: HashSet::new(),
+            items: Vec::new(),
             sel: 0,
             sel_key: None,
             scroll: 0,
@@ -385,18 +493,90 @@ impl App {
             note: None,
             manual: false,
         });
-        self.refresh_apps();
+        self.refresh();
     }
 
-    /// Opens the popup by hand, snooze or not; an open one stays as it is.
-    fn show(&mut self, qh: &QueueHandle<Self>) {
-        if self.popup.is_some() {
+    /// Opens the popup by hand on `view`, snooze or not; an open one switches
+    /// to it.
+    fn show(&mut self, qh: &QueueHandle<Self>, view: View) {
+        if self.popup.is_none() {
+            self.open_popup(qh, SHOW_REASON.into());
+            if let Some(p) = self.popup.as_mut() {
+                p.manual = true;
+            }
+        }
+        if self.popup.as_ref().is_some_and(|p| p.view != view) {
+            self.switch_view();
+        }
+    }
+
+    /// Tab: from the process list to Free up and back.
+    fn switch_view(&mut self) {
+        let Some(p) = self.popup.as_mut() else { return };
+        p.view = match p.view {
+            View::Running => View::Free,
+            View::Free => View::Running,
+        };
+        p.sel = 0;
+        p.sel_key = None;
+        p.scroll = 0;
+        p.armed = false;
+        p.note = None;
+        if p.view == View::Free {
+            self.free_msg = None;
+            self.scan_disk();
+        } else {
+            // CPU shares would average over the time spent away.
+            self.scanner.reset();
+        }
+        self.refresh();
+        self.draw_popup();
+    }
+
+    /// Measures the disk on a worker; the rows arrive as Note::Scanned.
+    fn scan_disk(&mut self) {
+        if self.scanning || self.freeing.is_some() {
             return;
         }
-        self.open_popup(qh, SHOW_REASON.into());
-        if let Some(p) = self.popup.as_mut() {
-            p.manual = true;
+        self.scanning = true;
+        let tx = self.notes.clone();
+        clean::spawn_scan(move |items, done| {
+            let _ = tx.send(Note::Scanned(items, done));
+        });
+    }
+
+    fn scanned(&mut self, items: Vec<clean::Item>, done: bool) {
+        self.disk = Some(items);
+        self.scanning = !done;
+        self.refresh();
+        self.draw_popup();
+    }
+
+    fn freed(&mut self, result: Result<String, String>) {
+        let Some((key, name)) = self.freeing.take() else { return };
+        // Gone until the disk is measured again, which follows by itself.
+        if let Some(d) = self.disk.as_mut() {
+            d.retain(|i| i.key != key);
         }
+        self.scanning = true;
+        self.free_msg = Some(match result {
+            Ok(m) => format!("{name}: {m}"),
+            Err(e) => format!("{name}: not freed: {e}"),
+        });
+        self.refresh();
+        self.draw_popup();
+    }
+
+    /// The Free up rows: memory read now, the disk as last measured.
+    fn free_items(&self) -> Vec<clean::Item> {
+        let mut items = clean::memory_items(clean::helper_installed());
+        items.extend(self.disk.iter().flatten().cloned());
+        if let Some((key, _)) = &self.freeing {
+            for it in items.iter_mut().filter(|i| &i.key == key) {
+                it.lock("being freed\u{2026}");
+            }
+        }
+        items
     }
 
     fn dismiss(&mut self) {
@@ -409,30 +589,41 @@ impl App {
         }
     }
 
-    fn refresh_apps(&mut self) {
+    /// Reads the rows of the view again, keeping the selection on the same thing.
+    fn refresh(&mut self) {
+        let Some(view) = self.popup.as_ref().map(|p| p.view) else { return };
+        let items = (view == View::Free).then(|| self.free_items());
         let Some(p) = self.popup.as_mut() else { return };
-        let closing: Vec<String> = self.closing.iter().map(|c| c.key.clone()).collect();
-        p.snap = self.scanner.scan(&closing);
-        let rows = p.snap.rows(&p.open);
-        match p.sel_key.as_ref().and_then(|k| rows.iter().position(|r| &r.node.key == k)) {
+        match items {
+            Some(items) => p.items = items,
+            None => {
+                let closing: Vec<String> = self.closing.iter().map(|c| c.key.clone()).collect();
+                p.snap = self.scanner.scan(&closing);
+            }
+        }
+        let keys = row_keys(p);
+        match p.sel_key.as_ref().and_then(|k| keys.iter().position(|r| r == k)) {
             Some(i) => p.sel = i,
             None => {
-                p.sel = p.sel.min(rows.len().saturating_sub(1));
-                p.sel_key = rows.get(p.sel).map(|r| r.node.key.clone());
+                p.sel = p.sel.min(keys.len().saturating_sub(1));
+                p.sel_key = keys.get(p.sel).cloned();
                 p.armed = false;
             }
         }
-        p.scroll = keep_in_view(p.sel, p.scroll, rows.len());
+        p.scroll = keep_in_view(p.sel, p.scroll, keys.len());
     }
 
     /// First Enter arms the selected row, the second closes it. A locked row
     /// says why instead.
     fn choose(&mut self) {
+        if self.popup.as_ref().is_some_and(|p| p.view == View::Free) {
+            return self.choose_free();
+        }
         let Some(p) = self.popup.as_mut() else { return };
         let rows = p.snap.rows(&p.open);
         let Some(n) = rows.get(p.sel).map(|r| r.node) else { return };
         match &n.close {
-            None => p.note = Some(n.why),
+            None => p.note = Some(format!("Locked: {}", n.why)),
             Some(_) if !p.armed => p.armed = true,
             Some(acts) => {
                 procs::terminate(acts);
@@ -440,25 +631,53 @@ impl App {
                 p.armed = false;
             }
         }
-        if p.armed || p.note.is_some() {
-            self.draw_popup();
-        } else {
-            self.refresh_apps();
-            self.draw_popup();
+        if !p.armed && p.note.is_none() {
+            self.refresh();
         }
+        self.draw_popup();
+    }
+
+    /// The same in Free up: the second Enter frees the row, on a worker.
+    fn choose_free(&mut self) {
+        let busy = self.freeing.is_some();
+        let Some(p) = self.popup.as_mut() else { return };
+        let Some(it) = p.items.get(p.sel) else { return };
+        match (&it.job, busy, p.armed) {
+            (None, _, _) => p.note = Some(format!("Locked: {}", it.why)),
+            (Some(_), true, _) => p.note = Some("Wait: one thing is freed at a time".into()),
+            (Some(_), false, false) => p.armed = true,
+            (Some(job), false, true) => {
+                let job = job.clone();
+                self.freeing = Some((it.key.clone(), it.name.clone()));
+                p.armed = false;
+                self.free_msg = None;
+                let (a, b) = (self.notes.clone(), self.notes.clone());
+                clean::spawn_free(
+                    job,
+                    move |r| {
+                        let _ = a.send(Note::Freed(r));
+                    },
+                    move |items, done| {
+                        let _ = b.send(Note::Scanned(items, done));
+                    },
+                );
+                self.refresh();
+            }
+        }
+        self.draw_popup();
     }
 
     fn select(&mut self, i: usize) {
         let Some(p) = self.popup.as_mut() else { return };
-        let rows = p.snap.rows(&p.open);
-        let i = i.min(rows.len().saturating_sub(1));
+        let keys = row_keys(p);
+        let i = i.min(keys.len().saturating_sub(1));
         if i != p.sel {
             p.sel = i;
-            p.sel_key = rows.get(i).map(|r| r.node.key.clone());
+            p.sel_key = keys.get(i).cloned();
             p.armed = false;
             p.note = None;
         }
-        p.scroll = keep_in_view(p.sel, p.scroll, rows.len());
+        p.scroll = keep_in_view(p.sel, p.scroll, keys.len());
         self.draw_popup();
     }
 
@@ -470,7 +689,7 @@ impl App {
     /// Right: open the selected group, or go into it when it is open.
     /// Left: fold it, or go to the group it is in.
     fn open_fold(&mut self, open: bool) {
-        let Some(p) = self.popup.as_mut() else { return };
+        let Some(p) = self.popup.as_mut().filter(|p| p.view == View::Running) else { return };
         let rows = p.snap.rows(&p.open);
         let Some(r) = rows.get(p.sel) else { return };
         let (key, depth, has_children, is_open) = (r.node.key.clone(), r.depth, !r.node.children.is_empty(), r.open);
@@ -501,7 +720,7 @@ impl App {
         let Some(i) = self.hovered else { return };
         let Some(p) = self.popup.as_ref() else { return };
         let i = p.scroll + i;
-        if i == p.sel {
+        if i == p.sel && p.view == View::Running {
             let is_open = p.snap.rows(&p.open).get(i).is_some_and(|r| r.open);
             self.open_fold(!is_open);
         } else {
@@ -513,7 +732,7 @@ impl App {
         if !self.pointer_in_popup {
             return;
         }
-        let in_view = self.popup.as_ref().map_or(0, |p| p.snap.rows(&p.open).len().saturating_sub(p.scroll).min(POPUP_ROWS));
+        let in_view = self.popup.as_ref().map_or(0, |p| row_keys(p).len().saturating_sub(p.scroll).min(POPUP_ROWS));
         self.hovered = draw::popup_row_at(y, in_view);
     }
 
@@ -552,18 +771,28 @@ impl App {
         }
         let (w, h) = (POPUP_W as i32 * s, POPUP_H as i32 * s);
         let Ok((buffer, data)) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
-        let status = match self.closing.last() {
-            Some(c) => format!("Closing {}\u{2026}", c.name),
-            None => String::new(),
-        };
-        let status = match (status.is_empty(), p.note) {
-            (true, Some(why)) => format!("Locked: {why}"),
-            _ => status,
-        };
-        let rows = p.snap.rows(&p.open);
-        let view = PopupView { reason: &p.reason, rows: &rows, ram: p.snap.ram, cpu: p.snap.cpu, sel: p.sel, scroll: p.scroll, armed: p.armed, status: &status };
         let mut cv = Canvas { buf: data, w, h };
-        draw::render_popup(&mut cv, &mut self.painter, &self.theme, &view, s);
+        if p.view == View::Free {
+            let status = match (&self.freeing, &p.note, &self.free_msg) {
+                (Some((_, name)), _, _) => format!("Freeing {name}\u{2026}"),
+                (None, Some(note), _) => note.clone(),
+                (None, None, Some(msg)) => msg.clone(),
+                _ => String::new(),
+            };
+            let ram_free = stats::meminfo().map_or(0, |(_, avail, _, _)| (avail * (1u64 << 30) as f64) as u64);
+            let disk_free = stats::disk("/").map_or(0, |(_, free)| free as u64);
+            let view = FreeView { items: &p.items, sel: p.sel, scroll: p.scroll, armed: p.armed, measured: self.disk.is_some() && !self.scanning, ram_free, disk_free, status: &status };
+            draw::render_free(&mut cv, &mut self.painter, &self.theme, &view, s);
+        } else {
+            let status = match (self.closing.last(), &p.note) {
+                (Some(c), _) => format!("Closing {}\u{2026}", c.name),
+                (None, Some(note)) => note.clone(),
+                _ => String::new(),
+            };
+            let rows = p.snap.rows(&p.open);
+            let view = PopupView { reason: &p.reason, rows: &rows, ram: p.snap.ram, cpu: p.snap.cpu, sel: p.sel, scroll: p.scroll, armed: p.armed, status: &status };
+            draw::render_popup(&mut cv, &mut self.painter, &self.theme, &view, s);
+        }
 
         let surface = p.layer.wl_surface();
         surface.set_buffer_scale(s);
@@ -671,6 +900,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         let page = POPUP_ROWS as isize - 1;
         match key {
             KEY_ESC => app.dismiss(),
+            KEY_TAB => app.switch_view(),
             KEY_ENTER | KEY_KPENTER => app.choose(),
             KEY_UP => app.step(-1),
             KEY_DOWN => app.step(1),
@@ -779,14 +1009,30 @@ fn main() {
         return;
     }
 
-    // `sysbar --show`: ask the running sysbar to open the popup.
-    if std::env::args().any(|a| a == "--show") {
-        let sent = show_addr().and_then(|a| UnixDatagram::unbound()?.send_to_addr(b"show", &a));
-        if let Err(e) = sent {
-            eprintln!("sysbar: is sysbar running? {e}");
-            std::process::exit(1);
+    // `sysbar --freeable`: the Free up rows ("x" marks what may be freed).
+    if std::env::args().any(|a| a == "--freeable") {
+        let helper = clean::helper_installed();
+        let mut items = clean::memory_items(helper);
+        items.extend(clean::disk_items(helper, |_| {}));
+        for it in items {
+            let mark = if it.job.is_some() { "x" } else { " " };
+            let size = it.size.map_or(String::new(), |b| format!("{}M", b >> 20));
+            let note = if it.job.is_some() { it.cost } else { format!("locked: {}", it.why) };
+            println!("{mark} {:<4} {:<40} {size:>7}  {note}", if it.kind == clean::Kind::Memory { "RAM" } else { "DISK" }, it.name);
         }
         return;
+    }
+
+    // `sysbar --show` / `--free`: ask the running sysbar to open the popup.
+    for (arg, msg) in [("--show", b"show"), ("--free", b"free")] {
+        if std::env::args().any(|a| a == arg) {
+            let sent = show_addr().and_then(|a| UnixDatagram::unbound()?.send_to_addr(msg, &a));
+            if let Err(e) = sent {
+                eprintln!("sysbar: is sysbar running? {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
     }
 
     // One malloc arena: the side threads then reserve no 64 MB arenas of their
@@ -808,6 +1054,7 @@ fn main() {
     let font = load_font();
     // `say` is started and forgotten; let the kernel reap it.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    let (notes, rx): (_, Channel<Note>) = channel::channel();
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -840,6 +1087,11 @@ fn main() {
         locked: false,
         locked_all: false,
         tried_limit: 0,
+        notes: notes.clone(),
+        disk: None,
+        scanning: false,
+        freeing: None,
+        free_msg: None,
         exit: false,
     };
     // SYSBAR_TEST_POPUP="text": open the popup at start, to see how it looks;
@@ -858,15 +1110,17 @@ fn main() {
             TimeoutAction::ToDuration(TICK)
         })
         .expect("sysbar: timer");
-    let (notes, rx): (_, Channel<Note>) = channel::channel();
-    watch_bar(notes.clone());
+    watch_hyprland(notes.clone());
     watch_show(notes);
     let note_qh = qh.clone();
     event_loop
         .handle()
         .insert_source(rx, move |event, _, app: &mut App| match event {
             channel::Event::Msg(Note::BarOpened) => app.remake_row(&note_qh),
-            channel::Event::Msg(Note::Show) => app.show(&note_qh),
+            channel::Event::Msg(Note::Show) => app.show(&note_qh, View::Running),
+            channel::Event::Msg(Note::Free) => app.show(&note_qh, View::Free),
+            channel::Event::Msg(Note::Scanned(items, done)) => app.scanned(items, done),
+            channel::Event::Msg(Note::Freed(result)) => app.freed(result),
             channel::Event::Closed => {}
         })
         .expect("sysbar: notes");

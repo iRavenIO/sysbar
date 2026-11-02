@@ -59,6 +59,47 @@ restarts it if its loop stops for 10 s.
 dummies: `SYSBAR_TEST_ONLY=name SYSBAR_TEST_POPUP="text" sysbar` offers only
 scopes whose name contains `name`.
 
+## Free up memory and disk
+
+Super Alt C (`sysbar --free`), or Tab in the process list, shows what can be
+freed, how much, and what freeing it costs. Same keys: Enter twice frees the
+selected row, Tab goes back to the process list, dim rows are locked and
+Enter on one says why.
+
+- Memory, read on every tick: drop the file cache, compact zram, defragment
+  free memory, and bring swap back into RAM. The last one is locked unless
+  everything in swap fits in available memory with 1G to spare; with zram it
+  takes more RAM than it gives back, and the row says how much.
+- Disk, measured on a worker thread when the list opens (rows appear as they
+  are measured): every folder in `~/.cache` over 20M, the Go module cache,
+  the npm cache, the trash, crash dumps, the journal down to 100M, old
+  pacman package versions, and `fstrim`, which hands freed space back to the
+  Mac's disk image. Biggest first.
+- Caches in your home are emptied by sysbar itself, as you: only a folder
+  right inside `~/.cache` or one of the few above, never following a link,
+  never entering another filesystem. The rest runs as root through the
+  `sysbar-clean` helper; until it is installed those rows stay locked:
+
+      sudo sh contrib/install-clean.sh
+
+  It needs no password, so it takes one action name from a fixed list
+  (`drop-caches`, `zram-compact`, `compact-memory`, `swap-cycle`, `journal`,
+  `coredumps`, `pacman`, `fstrim`) and never a path, checks again that swap
+  fits before bringing it back, and logs every run (`journalctl -t sysbar-clean`).
+- Freeing runs on a worker thread with normal scheduling, nice 10 and the
+  lowest disk priority, so the row, the popup and the desktop stay quick.
+  One thing at a time; the foot line says how much was freed.
+
+`sysbar --freeable` prints the list (`x` marks what may be freed).
+
+## Keys
+
+sysbar binds its own keys through Hyprland's control socket (Lua `eval`), and
+again after every config reload: Super Alt Delete and Super Alt Backspace
+(process list), Super Alt C (Free up). A key that is already bound, in
+`bindings.lua` say, is left as it is. Nothing is written to a config file;
+`hyprctl binds` shows them. `SYSBAR_KEYS=none` turns this off.
+
 ## Build and install
 
     cargo build --release
@@ -73,5 +114,6 @@ scopes whose name contains `name`.
 
 - `SYSBAR_FONT`: font file (default: `fc-match monospace`)
 - `SYSBAR_GPU_PATTERN`: kernel log text marking a GPU error (default `virtio_gpu`)
+- `SYSBAR_KEYS=none`: do not bind keys
 
 Colours for background, labels and warnings come from the current Omarchy theme.

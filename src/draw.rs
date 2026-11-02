@@ -5,6 +5,7 @@ use std::fs;
 
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
 
+use crate::clean::{Item, Kind};
 use crate::procs::Row;
 use crate::stats::{Level, Metric, Scale};
 
@@ -380,17 +381,7 @@ pub fn render_popup(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &PopupVi
         }
     }
 
-    // Scroll bar, when not everything fits.
-    let (list_top, list_h) = (POPUP_HEAD * s, POPUP_ROW * POPUP_ROWS as i32 * s);
-    if v.rows.len() > POPUP_ROWS {
-        let total = v.rows.len() as i32;
-        let bar_h = (list_h * POPUP_ROWS as i32 / total).max(8 * s);
-        let bar_y = list_top + (list_h - bar_h) * v.scroll as i32 / (total - POPUP_ROWS as i32).max(1);
-        cv.fill(cv.w - 8 * s, list_top, 3 * s, list_h, theme.sep);
-        cv.fill(cv.w - 8 * s, bar_y, 3 * s, bar_h, theme.label);
-    }
-
-    let total_top = list_top + list_h;
+    let total_top = scroll_bar(cv, theme, v.rows.len(), v.scroll, s);
     cv.fill(pad, total_top, cv.w - 2 * pad, s, theme.sep);
     let base = mid(total_top, POPUP_ROW * s, p);
     p.text(cv, pad, base, "  total, as the bar shows it", theme.fg);
@@ -398,7 +389,127 @@ pub fn render_popup(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &PopupVi
 
     let foot_top = total_top + POPUP_ROW * s;
     let foot = mid(foot_top, POPUP_FOOT * s, p);
-    let keys = "\u{2191}\u{2193} move   \u{2192} open   \u{2190} fold   Enter close   Esc   dim: locked";
+    let keys = "\u{2191}\u{2193} move   \u{2192} open   \u{2190} fold   Enter close   Tab free up   Esc   dim: locked";
+    let (text, color) = if v.status.is_empty() { (keys, theme.label) } else { (v.status, theme.warn) };
+    p.text(cv, pad, foot, text, color);
+}
+
+/// The scroll bar beside the rows, when not everything fits; returns where
+/// the rows end.
+fn scroll_bar(cv: &mut Canvas, theme: &Theme, rows: usize, scroll: usize, s: i32) -> i32 {
+    let (list_top, list_h) = (POPUP_HEAD * s, POPUP_ROW * POPUP_ROWS as i32 * s);
+    if rows > POPUP_ROWS {
+        let total = rows as i32;
+        let bar_h = (list_h * POPUP_ROWS as i32 / total).max(8 * s);
+        let bar_y = list_top + (list_h - bar_h) * scroll as i32 / (total - POPUP_ROWS as i32).max(1);
+        cv.fill(cv.w - 8 * s, list_top, 3 * s, list_h, theme.sep);
+        cv.fill(cv.w - 8 * s, bar_y, 3 * s, bar_h, theme.label);
+    }
+    list_top + list_h
+}
+
+/// `text` ending at `x`.
+fn right(cv: &mut Canvas, p: &mut Painter, x: i32, base: i32, text: &str, color: u32) {
+    let w = p.width(text);
+    p.text(cv, x - w, base, text, color);
+}
+
+/// `text` cut to `width` pixels, with an ellipsis when it was cut.
+fn fit(p: &mut Painter, text: &str, width: i32) -> String {
+    if p.width(text) <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        out.push(c);
+        if p.width(&out) + p.width("\u{2026}") > width {
+            out.pop();
+            break;
+        }
+    }
+    out + "\u{2026}"
+}
+
+pub struct FreeView<'a> {
+    pub items: &'a [Item],
+    pub sel: usize,
+    pub scroll: usize,
+    pub armed: bool,
+    /// Disk measured: rows of the disk are in the list.
+    pub measured: bool,
+    /// Memory and disk free now.
+    pub ram_free: u64,
+    pub disk_free: u64,
+    pub status: &'a str,
+}
+
+/// The Free up list: memory first, then the disk, biggest first. What can
+/// be freed is bright, with what freeing it costs; locked rows are dim and
+/// say why.
+pub fn render_free(cv: &mut Canvas, p: &mut Painter, theme: &Theme, v: &FreeView, scale: i32) {
+    let s = scale;
+    cv.fill(0, 0, cv.w, cv.h, theme.ok);
+    cv.fill(2 * s, 2 * s, cv.w - 4 * s, cv.h - 4 * s, theme.bg);
+    let pad = 14 * s;
+    p.set_size(13.0 * s as f32);
+    let mid = |top: i32, h: i32, p: &Painter| top + ((h as f32 + p.ascent() * 0.72) / 2.0).round() as i32;
+
+    let col_name = pad + 48 * s;
+    let col_size = pad + 400 * s;
+    let col_cost = col_size + 18 * s;
+    let cost_w = cv.w - pad - 6 * s - col_cost;
+
+    let head = mid(0, POPUP_HEAD * s, p);
+    p.text(cv, pad, head, "Free up memory and disk", theme.ok);
+    right(cv, p, col_size, head, "SIZE", theme.label);
+    p.text(cv, col_cost, head, "WHAT IT COSTS", theme.label);
+
+    for (i, it) in v.items.iter().enumerate().skip(v.scroll).take(POPUP_ROWS) {
+        let top = (POPUP_HEAD + POPUP_ROW * (i - v.scroll) as i32) * s;
+        let selected = i == v.sel;
+        if selected {
+            cv.fill_alpha(4 * s, top, cv.w - 14 * s, POPUP_ROW * s, if v.armed { theme.alert } else { theme.sep }, if v.armed { 90 } else { 255 });
+        }
+        let base = mid(top, POPUP_ROW * s, p);
+        let fg = if it.job.is_some() { theme.fg } else { theme.label };
+        let tag = match it.kind {
+            Kind::Memory => "RAM",
+            Kind::Disk => "DISK",
+        };
+        p.text(cv, pad, base, tag, if selected { theme.ok } else { theme.label });
+        let size = it.size.map_or(String::new(), gib);
+        let size_w = p.width(&size);
+        let name = fit(p, &it.name, col_size - col_name - size_w - 12 * s);
+        p.text(cv, col_name, base, &name, fg);
+        right(cv, p, col_size, base, &size, fg);
+        let (note, color) = if selected && v.armed {
+            ("Enter again to free it".to_string(), theme.alert)
+        } else if it.job.is_none() {
+            (it.why.clone(), theme.label)
+        } else {
+            (it.cost.clone(), theme.label)
+        };
+        let note = fit(p, &note, cost_w);
+        p.text(cv, col_cost, base, &note, color);
+    }
+
+    let total_top = scroll_bar(cv, theme, v.items.len(), v.scroll, s);
+    cv.fill(pad, total_top, cv.w - 2 * pad, s, theme.sep);
+    let base = mid(total_top, POPUP_ROW * s, p);
+    let reachable: u64 = v.items.iter().filter(|i| i.kind == Kind::Disk && i.job.is_some()).filter_map(|i| i.size).sum();
+    if v.measured {
+        p.text(cv, col_name, base, "the disk rows together", theme.fg);
+        let r = gib(reachable);
+        right(cv, p, col_size, base, &r, theme.fg);
+    } else {
+        p.text(cv, col_name, base, "measuring the disk\u{2026}", theme.label);
+    }
+    let free = format!("free now: {} RAM, {} disk", gib(v.ram_free), gib(v.disk_free));
+    p.text(cv, col_cost, base, &free, theme.label);
+
+    let foot_top = total_top + POPUP_ROW * s;
+    let foot = mid(foot_top, POPUP_FOOT * s, p);
+    let keys = "\u{2191}\u{2193} move   Enter free   Tab running apps   Esc   dim: locked";
     let (text, color) = if v.status.is_empty() { (keys, theme.label) } else { (v.status, theme.warn) };
     p.text(cv, pad, foot, text, color);
 }

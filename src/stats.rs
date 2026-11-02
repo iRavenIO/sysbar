@@ -112,7 +112,7 @@ fn pressure(path: &str, kind: &str) -> f32 {
         .unwrap_or(0.0)
 }
 
-fn disk(path: &str) -> Option<(f64, f64)> {
+pub fn disk(path: &str) -> Option<(f64, f64)> {
     let cpath = std::ffi::CString::new(path).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } != 0 {
